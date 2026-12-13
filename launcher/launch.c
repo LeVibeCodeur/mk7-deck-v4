@@ -10,7 +10,7 @@
 int main(int argc, char **argv) {
     char root[PATH_MAX], data[PATH_MAX], cfg[PATH_MAX], rom[PATH_MAX], code[PATH_MAX];
     ssize_t n=readlink("/proc/self/exe", root, sizeof(root)-1);
-    if(n<=0 || n>=sizeof(root)-1) return 2;
+    if(n<=0 || (size_t)n>=sizeof(root)-1) return 2;
     root[n]=0;
     char *slash=strrchr(root,'/');
     if(!slash) return 2;

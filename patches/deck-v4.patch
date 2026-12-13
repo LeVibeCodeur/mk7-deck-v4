@@ -1,0 +1,2658 @@
+--- a/crates/zakuro-gpu/src/lib.rs
++++ b/crates/zakuro-gpu/src/lib.rs
+@@ -159,6 +159,42 @@
+     pub(crate) columns: u32,
+ }
+ 
++/// Host-side diagnostics for one sampling interval. Waits inside a write-back
++/// are already included in writeback_us. These durations are not additive.
++#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
++pub struct GpuStats {
++    pub wait_room_us: u64,
++    pub wait_done_us: u64,
++    /// Nonempty write-back batches, then surfaces stored into guest memory.
++    pub writebacks: u64,
++    pub color: u64,
++    pub depth: u64,
++    pub writeback_us: u64,
++    /// Host bytes read for write-backs, including reused screen captures.
++    pub readback_bytes: u64,
++    /// Current counts, not interval deltas. Copy targets are a subset.
++    pub surfaces: u64,
++    pub copy_targets: u64,
++    /// New copy targets rejected by the persistent surface budget.
++    pub budget_misses: u64,
++    pub large_misses: u64,
++    pub copy_bytes: u64,
++    pub depth_tiles: u64,
++    pub tile_us: u64,
++    pub early_batches: u64,
++    pub early_busy: u64,
++    pub early_us: u64,
++}
++
++#[derive(Default)]
++struct TextureCopyProfile {
++    sync_us: u64,
++    total_us: u64,
++    worst_us: u64,
++    requests: u64,
++    accelerated: u64,
++}
++
+ pub struct Gpu {
+     /// external registers, 0x1EF00000 upwards, indexed by word.
+     pub external: Box<[u32]>,
+@@ -186,6 +222,9 @@
+     pub command_lists: u64,
+     pub draw_calls: u64,
+     pub fills: u64,
++    #[cfg(feature = "vulkan")]
++    gpu_texture_copy: bool,
++    texture_copy_profile: Option<TextureCopyProfile>,
+     pub transfers: u64,
+     /// vertices actually rasterized, as opposed to draw calls issued, a
+     /// draw call with a degenerate vertex count still counts as a call.
+@@ -218,6 +257,30 @@
+ }
+ 
+ impl Gpu {
++    #[cfg(feature = "vulkan")]
++    pub fn switch_tile_copy(&mut self) -> bool {
++        self.gpu_texture_copy = !self.gpu_texture_copy;
++        if let Some(hardware) = self.resources.hardware.as_mut() {
++            hardware.reset_depth_schedule();
++        }
++        if let Some(p) = &mut self.texture_copy_profile { *p = TextureCopyProfile::default(); }
++        let _ = self.take_gpu_stats();
++        self.gpu_texture_copy
++    }
++    /// Reset interval counters independently of the GPU-copy switch.
++    pub fn take_gpu_stats(&mut self) -> GpuStats {
++        #[cfg(feature = "vulkan")]
++        if let Some(hardware) = self.resources.hardware.as_mut() {
++            return hardware.take_gpu_stats();
++        }
++        GpuStats::default()
++    }
++
++    #[cfg(feature = "vulkan")]
++    pub fn take_tile_stats(&mut self) -> (bool,u64,u64,u64,u64,u64) {
++        let p = self.texture_copy_profile.as_mut().map(std::mem::take).unwrap_or_default();
++        (self.gpu_texture_copy,p.requests,p.accelerated,p.total_us,p.sync_us,p.worst_us)
++    }
+     pub fn new() -> Gpu {
+         Gpu {
+             external: vec![0; EXTERNAL_REGISTER_WORDS].into_boxed_slice(),
+@@ -233,6 +296,10 @@
+             command_lists: 0,
+             draw_calls: 0,
+             fills: 0,
++            #[cfg(feature = "vulkan")]
++            gpu_texture_copy: std::env::var("MK7_GPU_COPY").as_deref() == Ok("1"),
++            texture_copy_profile: (std::env::var("MK7_PROFILE").as_deref() == Ok("1"))
++                .then(TextureCopyProfile::default),
+             transfers: 0,
+             vertices_drawn: 0,
+             busy: std::time::Duration::ZERO,
+@@ -573,6 +640,10 @@
+         input_parameters: u32,
+         output_parameters: u32,
+     ) {
++        if let Some(profile) = &mut self.texture_copy_profile {
++            profile.requests += 1;
++        }
++        let started = self.texture_copy_profile.as_ref().map(|_| std::time::Instant::now());
+         // The transfer engine copies whole 16-byte blocks. Real hardware
+         // ignores the trailing bytes when size is not aligned.
+         let remaining_size = size & !15;
+@@ -611,8 +682,40 @@
+             (remaining_size as u64 + gaps * gap as u64).min(u32::MAX as u64) as u32
+         };
+         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
++        // Whole tiles from a drawn color buffer can remain on the host GPU.
++        // Keep the independent row/gap semantics of the CPU path below.
++        #[cfg(feature = "vulkan")]
++        if self.gpu_texture_copy {
++            if let Some(hardware) = self.resources.hardware.as_mut() {
++                let copy = raster::hardware::TileCopy {
++                    input,
++                    output,
++                    size: remaining_size,
++                    input_line: (input_width, input_gap),
++                    output_line: (output_width, output_gap),
++                };
++                match hardware.texture_copy(memory, &copy) {
++                    Ok(true) => {
++                        if let Some(profile) = &mut self.texture_copy_profile {
++                            profile.accelerated += 1;
++                            let us = started.map_or(0, |s| s.elapsed().as_micros() as u64);
++                            profile.total_us += us;
++                            profile.worst_us = profile.worst_us.max(us);
++                        }
++                        self.transfers += 1;
++                        return;
++                    }
++                    Ok(false) => {}
++                    Err(error) => log::error!("the GPU could not copy a texture, {error}"),
++                }
++            }
++        }
++        let waiting = self.texture_copy_profile.as_ref().map(|_| std::time::Instant::now());
+         self.sync_memory(memory, input, span(input_width, input_gap));
+         self.sync_memory(memory, output, span(output_width, output_gap));
++        if let (Some(p),Some(w)) = (&mut self.texture_copy_profile,waiting) {
++            p.sync_us += w.elapsed().as_micros() as u64;
++        }
+ 
+         log::debug!(
+             "texture copy: 0x{input_paddr:08X} -> 0x{output_paddr:08X} size 0x{remaining_size:X}, \
+@@ -657,6 +760,11 @@
+             }
+         }
+ 
++        if let (Some(p), Some(s)) = (&mut self.texture_copy_profile,started) {
++            let us = s.elapsed().as_micros() as u64;
++            p.total_us += us;
++            p.worst_us = p.worst_us.max(us);
++        }
+         self.transfers += 1;
+     }
+ 
+@@ -911,9 +1019,8 @@
+         let _ = (memory, addr, len);
+     }
+ 
+-    /// makes guest memory hold what the host GPU drew of the depth buffers
+-    /// over a range, for the CPU reading there. the CPU reads color buffers
+-    /// as memory holds them.
++    /// Makes depth and explicitly guarded texture-copy data visible to the
++    /// CPU. Ordinary color buffers remain as guest memory holds them.
+     pub fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
+         #[cfg(feature = "vulkan")]
+         if let Some(hardware) = self.resources.hardware.as_mut() {
+--- a/crates/zakuro-gpu/src/raster/hardware.rs
++++ b/crates/zakuro-gpu/src/raster/hardware.rs
+@@ -918,6 +918,122 @@
+     ring: Buffer,
+     /// the batch it holds while the GPU may still be running it.
+     pending: Option<u64>,
++}
++
++/// A negative test only. Surfaces are append-only and occupy immutable
++/// guest ranges. A bit is set before publishing any surface in its 64 KiB
++/// page and is never cleared. Positive or ambiguous queries still run all
++/// normal alias, stale/dirty and shadow checks. No guest data is cached.
++struct SurfacePages(Box<[u64]>);
++
++impl Default for SurfacePages {
++    fn default() -> Self {
++        Self(vec![0; 1024].into_boxed_slice())
++    }
++}
++
++impl SurfacePages {
++    fn include(&mut self, addr: u32, len: u32) {
++        let Some(last) = addr.checked_add(len.saturating_sub(1)) else {
++            self.0.fill(u64::MAX);
++            return;
++        };
++        for page in (addr >> 16)..=(last >> 16) {
++            self.0[(page >> 6) as usize] |= 1u64 << (page & 63);
++        }
++    }
++
++    fn possible(&self, addr: u32, len: u32) -> bool {
++        if len == 0 { return true; }
++        let Some(last) = addr.checked_add(len - 1) else { return true };
++        let (lo, hi) = (addr >> 16, last >> 16);
++        // Texture ranges are normally small. Bound the work on a huge query.
++        if hi - lo > 15 { return true; }
++        (lo..=hi).any(|p| self.0[(p >> 6) as usize] & (1u64 << (p & 63)) != 0)
++    }
++}
++
++/// MK7 can do two synchronous D24S8 reads per game frame, separated by
++/// fresh draws. Never reuse the first value. When a similar pass follows,
++/// let the GPU start drawing a prefix while the CPU records the rest.
++/// This only changes when ordinary batches are handed off. The read still
++/// uses its own barriers, fence, memory validation and fresh pixels.
++#[derive(Default)]
++struct DepthSchedule {
++    draws: u32,
++    threshold: u32,
++    remaining: u32,
++    tried: bool,
++}
++
++impl DepthSchedule {
++    fn observed_read(&mut self) {
++        // Ignore small passes and cap the lifetime even without a new read.
++        self.threshold = (self.draws * 2 / 3).clamp(48, 88);
++        self.remaining = if self.draws >= 64 { 4 } else { 0 };
++        self.draws = 0;
++        self.tried = false;
++    }
++
++    fn display(&mut self) {
++        self.remaining = self.remaining.saturating_sub(1);
++        self.draws = 0;
++        self.tried = false;
++    }
++
++    fn before_draw(&mut self) -> bool {
++        let due = self.remaining > 0 && !self.tried && self.draws == self.threshold;
++        self.tried |= due;
++        self.draws = (self.draws + 1).min(1024);
++        due
++    }
++}
++
++/// Framebuffers live for the whole session. Bound the number and approximate
++/// payload of additional surfaces created only to serve texture copies.
++/// A full budget never prevents reusing an existing surface.
++#[derive(Default)]
++struct CopyBudget {
++    targets: u64,
++    bytes: u64,
++}
++
++impl CopyBudget {
++    // MK7 allocates a burst of distinct small menu textures before the
++    // first race. Protect eight destinations and 32 MiB for larger copies.
++    // These are limits, not allocations. Never evict a live Vulkan image.
++    const TARGETS: u64 = 24;
++    const BYTES: u64 = 96 << 20;
++    const RESERVED_TARGETS: u64 = 8;
++    const RESERVED_BYTES: u64 = 32 << 20;
++    const LARGE_COPY: u32 = 64 << 10;
++
++    fn payload(width: u32, rows: u32, scale: u32) -> u64 {
++        // The scaled RGBA image, native image at scales over 1x, and at
++        // most four shadow bytes per guest pixel. Excludes driver padding,
++        // later interpolation twins and transient staging buffers.
++        let scaled = u64::from(scale).pow(2);
++        u64::from(width) * u64::from(rows) * 4 * (scaled + u64::from(scale > 1) + 1)
++    }
++
++    fn allows(&self, bytes: u64, size: u32) -> bool {
++        let (targets, capacity) = if size >= Self::LARGE_COPY {
++            (Self::TARGETS, Self::BYTES)
++        } else {
++            (Self::TARGETS - Self::RESERVED_TARGETS, Self::BYTES - Self::RESERVED_BYTES)
++        };
++        self.targets < targets && bytes <= capacity.saturating_sub(self.bytes)
++    }
++}
++
++/// a TextureCopy, its bytes in lines w/ gaps between them (see Gpu::texture_copy)
++pub(crate) struct TileCopy {
++    pub(crate) input: u32,
++    pub(crate) output: u32,
++    pub(crate) size: u32,
++    /// the bytes of each line and the gap after it, a zero gap means one contiguous run on that side
++    pub(crate) input_line: (u32, u32),
++    pub(crate) output_line: (u32, u32),
+ }
+ 
+ /// a display transfer's registers, taken apart.
+@@ -1706,6 +1822,12 @@
+     pushed: [Option<[u64; 3]>; BINDINGS],
+     readback: Option<Buffer>,
+     surfaces: Vec<Surface>,
++    surface_pages: SurfacePages,
++    copy_budget: CopyBudget,
++    depth_schedule: DepthSchedule,
++    depth_overlap: bool,
++    /// Optional CPU-side counters, independent of Vulkan timestamp queries.
++    gpu_stats: Option<crate::GpuStats>,
+     /// by the address of the decoded 2D texels.
+     textures: QuickMap<usize, Texture>,
+     /// by the six source faces, in PICA cube-face order.
+@@ -1793,6 +1915,20 @@
+ }
+ 
+ impl Hardware {
++    pub(crate) fn take_gpu_stats(&mut self) -> crate::GpuStats {
++        let Some(stats) = self.gpu_stats.as_mut() else { return crate::GpuStats::default() };
++        let mut sample = std::mem::take(stats);
++        sample.surfaces = self.surfaces.len() as u64;
++        sample.copy_targets = self.copy_budget.targets;
++        sample.copy_bytes = self.copy_budget.bytes;
++        sample
++    }
++
++    #[cfg(test)]
++    pub(crate) fn enable_test_stats(&mut self) {
++        self.gpu_stats = Some(crate::GpuStats::default());
++    }
++
+     /// on a device of its own, keeping no pipelines, as the tests draw.
+     #[cfg(test)]
+     pub fn new() -> Result<Hardware, String> {
+@@ -1980,6 +2116,11 @@
+                 pushed: [None; BINDINGS],
+                 readback: None,
+                 surfaces: Vec::new(),
++                surface_pages: SurfacePages::default(),
++                copy_budget: CopyBudget::default(),
++                depth_schedule: DepthSchedule::default(),
++                depth_overlap: std::env::var("MK7_DEPTH_OVERLAP").as_deref() != Ok("0"),
++                gpu_stats: (std::env::var("MK7_PROFILE").as_deref() == Ok("1")).then(crate::GpuStats::default),
+                 textures: QuickMap::default(),
+                 cube_textures: QuickMap::default(),
+                 copies: QuickMap::default(),
+@@ -2801,6 +2942,7 @@
+                     }
+                 };
+                 self.uploads = true;
++                self.surface_pages.include(addr, width * height * kind.bytes());
+                 self.surfaces.push(Surface {
+                     image,
+                     addr,
+@@ -2909,6 +3051,7 @@
+     /// draws pictures in between into twins of the surfaces from now on,
+     /// for frame interpolation, or stops, the twins no longer different.
+     pub(crate) fn set_twins(&mut self, twins: bool) {
++        if twins { self.reset_depth_schedule(); }
+         if !twins {
+             // what waits for them goes first, it may draw into them
+             if self.recording {
+@@ -3614,8 +3757,13 @@
+                     let left = surface.dirty.and_then(|dirty| without(dirty, rows));
+                     if left != surface.dirty {
+                         surface.dirty = left;
+-                        // the next draw guards what it draws again
+-                        surface.guarded = None;
++                        // The remaining rows of a copied texture are still
++                        // pending CPU reads. Keep their guard marker until
++                        // the last such row goes away or is written back.
++                        // Depth reads are always handled by sync_depth.
++                        if left.is_none() || matches!(surface.kind, Kind::Depth(_)) {
++                            surface.guarded = None;
++                        }
+                         surface.write_guarded = None;
+                     }
+                     if left.is_none() {
+@@ -3714,7 +3862,9 @@
+     /// makes sure guest memory holds what the GPU drew over a range, before
+     /// something reads it.
+     pub(crate) fn prepare_read<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
+-        if self.surfaces.iter().any(|s| s.dirty_overlaps(addr, len)) {
++        if self.surface_pages.possible(addr, len)
++            && self.surfaces.iter().any(|s| s.dirty_overlaps(addr, len))
++        {
+             self.sync(memory, addr, len)?;
+         }
+         Ok(())
+@@ -4225,8 +4375,23 @@
+         // blocks used again add nothing to the ring, so a batch can run on
+         // past where it used to be handed over, which moves when that
+         // happens but not what is drawn
++        let early = self.depth_schedule.before_draw();
+         if self.used > RING_FLUSH {
+             self.submit()?;
++        } else if early && self.depth_overlap && self.recording && self.used != 0
++            && !self.twins && pass == Pass::Real && self.twin_draws.is_empty()
++        {
++            // Reserve a spare for the upcoming read. Never introduce a
++            // queue-room wait just to perform an optional early submission.
++            let started = self.gpu_stats.as_ref().map(|_| std::time::Instant::now());
++            if self.free.len() < 2 { self.retire_finished()?; }
++            let ready = self.free.len() >= 2;
++            if ready { self.submit()?; }
++            if let (Some(t), Some(stats)) = (started, self.gpu_stats.as_mut()) {
++                stats.early_batches += u64::from(ready);
++                stats.early_busy += u64::from(!ready);
++                stats.early_us += t.elapsed().as_micros() as u64;
++            }
+         }
+         if self.arrays.len() > MOST_ARRAYS {
+             self.arrays.retain(|_, seen| seen.at.is_some());
+@@ -4300,9 +4465,10 @@
+ 
+         let mut views = [self.blank.view; 3];
+         let mut twin_views = [self.blank.view; 3];
+-        let mut samplers = [vk::Sampler::null(); 3];
++        let off = self.sampler(Filtering::OFF)?;
++        let mut samplers = [off; 3];
+         let mut cube_view = self.blank_cube.view;
+-        let mut cube_sampler = self.sampler(Filtering::OFF)?;
++        let mut cube_sampler = off;
+         let mut lod_biases = [0i16; 3];
+         let mut enabled = 0;
+         for (unit, bound) in draw.textures.iter().enumerate() {
+@@ -4341,7 +4507,7 @@
+                     }
+                     enabled |= 1 << unit;
+                 }
+-                None => samplers[unit] = self.sampler(Filtering::OFF)?,
++                None => {}
+             }
+         }
+         let read = Read { light: draw.lighting.map_or(0, Lighting::tables_read), procedural: draw.proctex, fog: draw.fog };
+@@ -4845,6 +5011,7 @@
+     /// been put back as a saved state had it. each buffer takes memory's
+     /// bytes at its next use.
+     pub(crate) fn forget(&mut self) {
++        self.reset_depth_schedule();
+         // the heap starts over before the next draw
+         self.arrays.clear();
+         self.heap_used = HEAP_SIZE;
+@@ -4870,11 +5037,12 @@
+         self.sync_where(memory, addr, len, |_| true)
+     }
+ 
+-    /// the same over the depth buffers alone, for the CPU reading where a
+-    /// depth buffer was drawn. the color buffers there it reads as memory
+-    /// holds them, see draw, even over memory a depth buffer had before.
++    /// CPU reads request depth data and the color surfaces explicitly
++    /// guarded by TextureCopy. Other color draws keep their usual behavior.
+     pub(crate) fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
+-        self.sync_where(memory, addr, len, |surface| matches!(surface.kind, Kind::Depth(_)))
++        // Include color surfaces only when an accelerated TextureCopy explicitly
++        // marked their output for CPU reads. Regular color draws keep the old semantics.
++        self.sync_where(memory, addr, len, |surface| matches!(surface.kind, Kind::Depth(_)) || surface.guarded.is_some())
+     }
+ 
+     fn sync_where<M: GpuMemory>(
+@@ -4997,11 +5165,281 @@
+         self.capture(target)?;
+         // turned upright for showing at any scale, at the console's own too
+         // that beats the CPU waiting for the GPU and decoding the buffer
++        self.depth_schedule.display();
+         self.capture_screen(target)?;
+         if twinned && self.direct {
+             self.upright_image(target, true)?;
+         }
+         self.submit()?;
++        Ok(true)
++    }
++
++
++    pub(crate) fn reset_depth_schedule(&mut self) {
++        self.depth_schedule = DepthSchedule::default();
++    }
++
++    /// A TextureCopy can ask for one 8x8 D24S8 tile from a large depth
++    /// image. Only the destination becomes CPU-visible here. The original
++    /// image stays dirty and guarded, so any later CPU read or write is
++    /// still synchronized by the normal path. Never coalesce two reads:
++    /// another draw may change the tile even in the same frame.
++    fn read_depth_tile<M: GpuMemory>(&mut self, memory: &mut M, c: &TileCopy) -> Result<bool, String> {
++        let scale = self.scale;
++        // Odd scales select the unambiguous centre sample. Keep the
++        // existing whole-image blit for tie-breaking at even scales.
++        if c.size != 256 || c.input_line.1 != 0 || c.output_line.1 != 0
++            || !matches!(scale, 1 | 3) || self.twins || c.input.checked_add(256).is_none()
++            || c.output.checked_add(256).is_none()
++        { return Ok(false); }
++        let mut sources = self.surfaces.iter().filter(|s| s.overlaps(c.input,256));
++        let Some(s) = sources.next() else { return Ok(false) };
++        if sources.next().is_some() || !s.tiled || !matches!(s.kind,Kind::Depth(4))
++            || s.stale.is_some() || s.cleared.is_some() || s.guarded.is_none()
++            || s.width == 0 || s.width%8 != 0 || s.height%8 != 0
++            || c.input<s.addr || c.input+256 > s.addr+s.size()
++            || self.surfaces.iter().any(|out| out.overlaps(c.output,256))
++        { return Ok(false); }
++        let offset=c.input-s.addr;
++        if offset%256!=0 {return Ok(false);}
++        let tile_row = 8 * s.row_bytes();
++        let x = offset % tile_row / 256 * 8;
++        let y = offset / tile_row * 8;
++        if !s.dirty.is_some_and(|(lo,hi)| lo<=y && y+8<=hi) {return Ok(false);}
++        let mut old=[0u8;256];
++        memory.read(c.input,&mut old);
++        if !s.shadows(offset as usize..offset as usize+256,&old){return Ok(false);}
++        // Reuse the production blit before a scaled read. Even an odd
++        // downscale can change a low depth bit when the driver blits D24.
++        // On devices that cannot blit depth, sample as scale_down_depth does.
++        let index = self.surfaces.iter().position(|v| std::ptr::eq(v,s)).unwrap();
++        let native = s.native.is_some();
++        let n = if native { 1 } else { scale };
++        let image = s.native.as_ref().unwrap_or(&s.image).image;
++        let origin=vk::Offset3D{x:(x*n) as i32,y:((s.height-y-8)*n) as i32,z:0};
++        let extent=vk::Extent3D{width:8*n,height:8*n,depth:1};
++        let pixels=u64::from(64*n*n);
++        let len=pixels*5;
++        let start=self.gpu_stats.as_ref().map(|_|std::time::Instant::now());
++        self.begin()?;
++        self.end_rendering();
++        self.barrier();
++        if native {
++            self.blit(index,false);
++            self.barrier();
++        }
++        if self.readback.as_ref().is_none_or(|b| b.size<len){
++            let next=self.buffer(len.next_power_of_two(),vk::BufferUsageFlags::TRANSFER_DST,true)?;
++            if let Some(old)=self.readback.replace(next){ self.destroy_buffer(&old); }
++        }
++        let dst=self.readback.as_ref().unwrap().buffer;
++        let region=|aspect,at| vk::BufferImageCopy::default()
++            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
++            .image_offset(origin).image_extent(extent).buffer_offset(at);
++        let regions=[region(vk::ImageAspectFlags::DEPTH,0),region(vk::ImageAspectFlags::STENCIL,pixels*4)];
++        let host=[vk::MemoryBarrier2::default()
++            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
++            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
++            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
++            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
++        // SAFETY: single-layer image in GENERAL, tile bounds checked above,
++        // disjoint aspect ranges totalling len bytes, mapped transfer target.
++        unsafe {
++            self.unfenced=true;
++            self.device.cmd_copy_image_to_buffer(self.commands,image,vk::ImageLayout::GENERAL,dst,&regions);
++            self.device.cmd_pipeline_barrier2(self.commands,&vk::DependencyInfo::default().memory_barriers(&host));
++        }
++        self.submit()?;
++        self.wait()?;
++        let buf=self.readback.as_ref().unwrap();
++        if buf.incoherent {
++            let range=[vk::MappedMemoryRange::default().memory(buf.memory).offset(0).size(vk::WHOLE_SIZE)];
++            // SAFETY: the entire allocation is mapped, and all writes finished.
++            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate tile"))?;
++        }
++        // SAFETY: the batch has completed, the allocation is live and at
++        // least len bytes, and the slice never leaves this call.
++        let data=unsafe{std::slice::from_raw_parts(buf.mapped,len as usize)};
++        let (depth,stencil)=data.split_at(pixels as usize*4);
++        let mut bytes=[0u8;256];
++        for row in 0..8 {
++            for col in 0..8 {
++                let i=(((7-row)*n+n/2)*8*n+col*n+n/2) as usize;
++                let v=u32::from_le_bytes(depth[i*4..i*4+4].try_into().unwrap());
++                let d=if self.depth_format==FLOAT_DEPTH_FORMAT { d24_from_float(f32::from_bits(v)) } else {v&0xFFFFFF};
++                let out=morton_offset(col,row,8,4) as usize;
++                bytes[out..out+4].copy_from_slice(&(d|((stencil[i] as u32)<<24)).to_le_bytes());
++            }
++        }
++        memory.write(c.output,&bytes);
++        self.depth_schedule.observed_read();
++        if let (Some(t),Some(stats))=(start,self.gpu_stats.as_mut()){
++            stats.depth_tiles+=1;
++            stats.readback_bytes+=len;
++            stats.tile_us+=t.elapsed().as_micros() as u64;
++        }
++        Ok(true)
++    }
++
++    /// a TextureCopy out of a color buffer the GPU holds, done on the GPU, false for anything else, which the CPU does
++    /// whole tiles of the buffer laid out as tiles again, a bit of the picture turned into a texture (Final Fantasy Explorers does 6 a frame)
++    /// on the CPU each one waited on the GPU, wrote the buffer back and sent the texture up again, ouch
++    pub(crate) fn texture_copy<M: GpuMemory>(&mut self, memory: &mut M, copy: &TileCopy) -> Result<bool, String> {
++        let c = copy;
++        if c.size == 256 && self.read_depth_tile(memory,c)? { return Ok(true); }
++        // where in a buffer it reads, when it's whole tiles from the same place in each row of tiles into lines of tiles
++        // as wide, x and the width in pixels, y and the rows in rows of memory from the buffer's start, then the output's width
++        let place = |s: &Surface| {
++            if !matches!(s.kind, Kind::Color(_)) || !s.tiled || c.input < s.addr || c.size == 0 {
++                return None;
++            }
++            let tile = 64 * s.kind.bytes();
++            if s.width == 0 || !s.width.is_multiple_of(8) {
++                return None;
++            }
++            let tile_row = s.width / 8 * tile;
++            // A gap of zero makes only that side contiguous, ignoring its width field.
++            // Map contiguous input to full source tile rows. Contiguous output is
++            // packed at the effective input line width. Gapped sides keep their widths.
++            let (line, skip) = match c.input_line {
++                (_, 0) => (tile_row, 0),
++                (0, _) => return None,
++                line => line,
++            };
++            let (out_line, out_skip) = match c.output_line {
++                (_, 0) => (line, 0),
++                (0, _) => return None,
++                line => line,
++            };
++            let offset = c.input - s.addr;
++            let whole = line > 0
++                && line.is_multiple_of(tile)
++                && line.checked_add(skip) == Some(tile_row)
++                && out_line == line
++                && out_skip.is_multiple_of(tile)
++                && c.size.is_multiple_of(line)
++                && offset.is_multiple_of(tile)
++                && (offset % tile_row + line <= tile_row
++                    || (c.input_line.1 == 0 && c.output_line.1 == 0));
++            if !whole {
++                return None;
++            }
++            let (x, y, rows) = (offset % tile_row / tile * 8, offset / tile_row * 8, c.size / line * 8);
++            let out_width = out_line.checked_add(out_skip)? / tile * 8;
++            // textures go up to 1024
++            let pixels = line / tile * 8;
++            // A packed run can begin partway across a tile row. Each destination
++            // row then consists of that row's tail and the next one's head.
++            let span = rows.checked_add(if x + pixels > s.width { 8 } else { 0 })?;
++            (y.checked_add(span)? <= s.height && out_width <= 1024 && rows <= 1024)
++                .then_some((x, y, pixels, rows, out_width, span))
++        };
++        // the buffer that drew those rows last
++        let Some((found, (x, y, copy_width, rows, out_width, span))) = (0..self.surfaces.len())
++            .filter_map(|i| Some((i, place(&self.surfaces[i])?)))
++            .max_by_key(|&(i, (_, y, _, _, _, span))| newest(&self.surfaces[i], (y, y + span)))
++        else {
++            return Ok(false);
++        };
++        // rows memory has already are the CPU's
++        if !newest(&self.surfaces[found], (y, y + span)).0 {
++            return Ok(false);
++        }
++        let (addr, width, height, kind) = {
++            let s = &self.surfaces[found];
++            (s.addr, s.width, s.height, s.kind)
++        };
++        // an output over the rows read is the CPU's too, which goes in order
++        let row_bytes = (width * kind.bytes()) as u64;
++        let (read, read_end) = (addr as u64 + y as u64 * row_bytes, addr as u64 + (y + span) as u64 * row_bytes);
++        let output_end = c.output as u64 + (out_width * rows * kind.bytes()) as u64;
++        if output_end > u32::MAX as u64 || (read < output_end && (c.output as u64) < read_end) {
++            return Ok(false);
++        }
++        let payload = CopyBudget::payload(out_width, rows, self.scale);
++        if !self.copy_budget.allows(payload, c.size)
++            && !self.surfaces.iter().any(|s| {
++                s.addr == c.output && s.width == out_width && s.height == rows && s.kind == kind && s.tiled
++            })
++        {
++            if let Some(stats) = &mut self.gpu_stats {
++                stats.budget_misses += 1;
++                stats.large_misses += u64::from(c.size >= CopyBudget::LARGE_COPY);
++            }
++            return Ok(false);
++        }
++        self.begin()?;
++        // a flush looking one of them up drops what the other had checked
++        let (source, target) = loop {
++            let source = self.surface_rows(memory, addr, (width, height), kind, true, Some((y, y + span)))?;
++            let before = self.surfaces.len();
++            let target = self.surface(memory, c.output, (out_width, rows), kind, true);
++            // Count once, including a surface retained after an upload error.
++            if self.surfaces.len() > before {
++                self.copy_budget.bytes += payload;
++                self.copy_budget.targets += 1;
++            }
++            let target = target?;
++            if self.surfaces[source].checked && self.surfaces[target].checked {
++                break (source, target);
++            }
++        };
++        // and in between, from the input's twin into the output's, which holds what the output did b4
++        let twinned = self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
++        let twinned = twinned
++            && match self.make_twin(target) {
++                Ok(()) => true,
++                Err(error) => {
++                    log::error!("the GPU could not copy the picture in between, {error}");
++                    self.set_twins(false);
++                    false
++                }
++            };
++        self.end_rendering();
++        self.mark(Work::Copy, false);
++        self.barrier();
++        let n = self.scale;
++        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
++        // the images hold rows bottom first, the output's rows are all of it
++        let part = |sx: u32, sy: u32, dx: u32, w: u32| vk::ImageCopy::default()
++            .src_subresource(layers)
++            .dst_subresource(layers)
++            .src_offset(vk::Offset3D { x: (sx * n) as i32, y: ((height - sy - rows) * n) as i32, z: 0 })
++            .dst_offset(vk::Offset3D { x: (dx * n) as i32, y: 0, z: 0 })
++            .extent(vk::Extent3D { width: w * n, height: rows * n, depth: 1 });
++        let first = copy_width.min(width - x);
++        let mut region = [part(x, y, 0, first), vk::ImageCopy::default()];
++        let region = if first == copy_width {
++            &region[..1]
++        } else {
++            // In 3DS storage the next eight scanlines start one tile row
++            // higher in the Vulkan image. Each strip preserves sample order.
++            region[1] = part(0, y + 8, first, copy_width - first);
++            &region[..]
++        };
++        let image = |s: &Surface, twin: bool| match &s.twin {
++            Some(image) if twin && s.twinned => image.image,
++            _ => s.image.image,
++        };
++        for twin in [false, true].into_iter().take(if twinned { 2 } else { 1 }) {
++            let from = image(&self.surfaces[source], twin);
++            let to = image(&self.surfaces[target], twin);
++            // safe bc we're recording, outside rendering, between two color images in the general layout,
++            // the regions inside them
++            unsafe {
++                self.unfenced = true;
++                self.device.cmd_copy_image(self.commands, from, vk::ImageLayout::GENERAL, to, vk::ImageLayout::GENERAL, region);
++            }
++        }
++        if twinned {
++            self.surfaces[target].twin_changed();
++        }
++        self.uploads = true;
++        self.surfaces[target].drew((0, rows));
++        self.surfaces[target].guard(memory);
++        self.surfaces[target].guard_writes(memory);
++        self.overdrawn(target, (0, rows), None);
++        log::debug!("texture copy of {copy_width}x{rows} at {x},{y} of 0x{addr:08X} on the GPU");
+         Ok(true)
+     }
+ 
+@@ -5048,6 +5486,7 @@
+     /// not be, Inazuma Eleven GO reads 800 rows drawn as 1024, one holding
+     /// all of it goes first.
+     fn texture_source(&self, texture: &DrawnTexture) -> Option<(usize, u32)> {
++        if !self.surface_pages.possible(texture.addr, 1) { return None; }
+         let depth = match texture.format {
+             ColorFormat::Rgba8 => Some(Kind::Depth(4)),
+             ColorFormat::Rgb8 => Some(Kind::Depth(3)),
+@@ -5068,9 +5507,29 @@
+             .max_by_key(|&(i, row)| (row + texture.height <= self.surfaces[i].height, newest(&self.surfaces[i], (row, row + texture.height))))
+     }
+ 
+-    /// whether the surface a texture is rows of holds all of its rows.
+-    pub(crate) fn covers(&self, texture: &DrawnTexture) -> bool {
+-        self.texture_source(texture).is_some_and(|(index, row)| row + texture.height <= self.surfaces[index].height)
++    /// One immutable lookup per texture unit. Sources are deliberately
++    /// resolved again at copy time, after other units may have written back.
++    pub(crate) fn texture_coverage<M: GpuMemory>(
++        &self, memory: &mut M, texture: &DrawnTexture, one_size: impl FnOnce() -> bool,
++    ) -> Option<bool> {
++        let (index, row) = self.texture_source(texture)?;
++        if self.drawn_rows(texture, index, row)
++            || (one_size() && self.unchanged_rows(memory, texture, index, row))
++        {
++            Some(row + texture.height <= self.surfaces[index].height)
++        } else {
++            None
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn holds(&self, texture: &DrawnTexture) -> bool {
++        self.texture_source(texture).is_some_and(|(i, row)| self.drawn_rows(texture, i, row))
++    }
++
++    #[cfg(test)]
++    pub(crate) fn holds_unchanged<M: GpuMemory>(&self, memory: &mut M, texture: &DrawnTexture) -> bool {
++        self.texture_source(texture).is_some_and(|(i, row)| self.unchanged_rows(memory, texture, i, row))
+     }
+ 
+     /// whether a texture is rows of a surface the GPU drew and guest memory
+@@ -5078,8 +5537,7 @@
+     /// cleared of it hold what memory held then, when memory may have
+     /// changed there since, or another surface drew over them, the texture
+     /// comes from memory once what was drawn is written back.
+-    pub(crate) fn holds(&self, texture: &DrawnTexture) -> bool {
+-        let Some((index, row)) = self.texture_source(texture) else { return false };
++    fn drawn_rows(&self, texture: &DrawnTexture, index: usize, row: u32) -> bool {
+         let surface = &self.surfaces[index];
+         let changed = surface.cleared.is_some_and(|(from, to)| {
+             let (from, to) = (from.max(row), to.min(row + texture.height));
+@@ -5101,8 +5559,7 @@
+     /// frame back, then draws the frame over itself as a texture its own
+     /// width, would otherwise have the console's resolution in memory take
+     /// the place of the scaled frame.
+-    pub(crate) fn holds_unchanged<M: GpuMemory>(&self, memory: &mut M, texture: &DrawnTexture) -> bool {
+-        let Some((index, row)) = self.texture_source(texture) else { return false };
++    fn unchanged_rows<M: GpuMemory>(&self, memory: &mut M, texture: &DrawnTexture, index: usize, row: u32) -> bool {
+         let surface = &self.surfaces[index];
+         if !matches!(surface.kind, Kind::Color(_)) || surface.dirty.is_some() || surface.stale.is_some() {
+             return false;
+@@ -5912,12 +6369,21 @@
+     /// retires the oldest batch in flight, timing the wait for it when the
+     /// GPU's times are being measured.
+     fn block(&mut self, why: Wait) -> Result<(), String> {
+-        let start = self.timing.is_some().then(std::time::Instant::now);
++        let start = (self.timing.is_some() || self.gpu_stats.is_some()).then(std::time::Instant::now);
+         self.retire_oldest()?;
+-        if let (Some(start), Some(timing)) = (start, self.timing.as_mut()) {
+-            let waited = &mut timing.waited[why as usize];
+-            waited.0 += start.elapsed().as_secs_f64() * 1e3;
+-            waited.1 += 1;
++        if let Some(start) = start {
++            let elapsed = start.elapsed();
++            if let Some(timing) = self.timing.as_mut() {
++                let waited = &mut timing.waited[why as usize];
++                waited.0 += elapsed.as_secs_f64() * 1e3;
++                waited.1 += 1;
++            }
++            if let Some(stats) = &mut self.gpu_stats {
++                match why {
++                    Wait::Room => stats.wait_room_us += elapsed.as_micros() as u64,
++                    Wait::Done => stats.wait_done_us += elapsed.as_micros() as u64,
++                }
++            }
+         }
+         Ok(())
+     }
+@@ -5973,6 +6439,10 @@
+     /// when those still hold them, else running the batch and reading them
+     /// back.
+     fn write_back<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
++        if dirty.is_empty() {
++            return Ok(());
++        }
++        let start = self.gpu_stats.as_ref().map(|_| std::time::Instant::now());
+         self.mark(Work::Download, false);
+         let (captured, others): (Vec<usize>, Vec<usize>) =
+             dirty.into_iter().partition(|&i| self.surfaces[i].captured().is_some());
+@@ -5994,7 +6464,14 @@
+             // SAFETY: the batch that filled the buffer is done, and nothing
+             // writes it again before this returns
+             let data = unsafe { std::slice::from_raw_parts(buffer.mapped, buffer.size as usize) };
++            if let Some(stats) = &mut self.gpu_stats {
++                stats.readback_bytes += buffer.size;
++            }
+             self.store(memory, i, data);
++        }
++        if let (Some(start), Some(stats)) = (start, &mut self.gpu_stats) {
++            stats.writebacks += 1;
++            stats.writeback_us += start.elapsed().as_micros() as u64;
+         }
+         Ok(())
+     }
+@@ -6084,6 +6561,9 @@
+             unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+         }
+         let mapped = readback.mapped;
++        if let Some(stats) = &mut self.gpu_stats {
++            stats.readback_bytes += total;
++        }
+         for (&i, &offset) in dirty.iter().zip(&offsets) {
+             // SAFETY: the GPU finished writing the buffer, and the range was
+             // sized for this surface
+@@ -6102,6 +6582,12 @@
+ 
+     /// writes what the GPU read back of a surface to guest memory.
+     fn store<M: GpuMemory>(&mut self, memory: &mut M, index: usize, data: &[u8]) {
++        if let Some(stats) = &mut self.gpu_stats {
++            match self.surfaces[index].kind {
++                Kind::Color(_) => stats.color += 1,
++                Kind::Depth(_) => stats.depth += 1,
++            }
++        }
+         // the drawing goes over some rows of a shadow a pixel stood in for
+         self.surfaces[index].shadow();
+         let s = &self.surfaces[index];
+@@ -6604,6 +7090,89 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn texture_copy_surface_pages_never_drop_an_alias() {
++        let mut pages = SurfacePages::default();
++        assert!(!pages.possible(0x1f00_0000, 4));
++        pages.include(0x1f3f_fff0, 64);
++        pages.include(0x1f00_0000, 16);
++        pages.include(0xffff_fff0, 16);
++        assert!(pages.possible(0x1f00_0000, 1));
++        assert!(pages.possible(0x1f40_000f, 4));
++        assert!(pages.possible(0x1f3e_fff0, 0x10010));
++        assert!(!pages.possible(0x1f41_0000, 64));
++        assert!(pages.possible(0xffff_ffff, 1));
++        assert!(pages.possible(0xffff_ffff, 2));
++        for n in 0..128 {
++            let addr = 0x1400_0000 + n * 0x80000 + (n * 811) % 65536;
++            let len = 17 + 1113 * n;
++            pages.include(addr, len);
++            for start in [addr - 1, addr, addr + len / 2, addr + len - 1] {
++                assert!(pages.possible(start, 2));
++            }
++        }
++    }
++
++    #[test]
++    fn texture_copy_depth_schedule_is_local_bounded_and_expires() {
++        let mut schedule = DepthSchedule::default();
++        for _ in 0..120 { assert!(!schedule.before_draw()); }
++        schedule.observed_read();
++        for _ in 0..4 {
++            schedule.display();
++            let attempts: Vec<_> = (0..160).filter(|_| schedule.before_draw()).collect();
++            if schedule.remaining > 0 { assert_eq!(attempts, [80]); }
++            else { assert!(attempts.is_empty()); }
++        }
++        schedule.display();
++        for _ in 0..24 { assert!(!schedule.before_draw()); }
++        schedule.observed_read();
++        for _ in 0..5000 { assert!(!schedule.before_draw()); }
++        schedule.observed_read();
++        assert_eq!(schedule.threshold, 88);
++    }
++
++    #[test]
++    fn texture_copy_budget_accounts_for_scale_and_count() {
++        let one = CopyBudget::payload(1024, 1024, 1);
++        let three = CopyBudget::payload(1024, 1024, 3);
++        assert_eq!(one, 8 << 20);
++        assert_eq!(three, 44 << 20);
++        let large = CopyBudget::LARGE_COPY;
++        assert!(!CopyBudget::default().allows(CopyBudget::payload(1024, 1024, 8), large));
++        let near_limit = CopyBudget { targets: 2, bytes: 2 * three };
++        assert!(near_limit.allows(one, large));
++        assert!(!near_limit.allows(three, large));
++        let full = CopyBudget { targets: CopyBudget::TARGETS, bytes: 4096 };
++        assert!(!full.allows(one, large));
++    }
++
++    #[test]
++    fn texture_copy_race_survives_menu_pressure_and_stays_bounded() {
++        let mut budget = CopyBudget::default();
++        for _ in 0..32 {
++            let menu = CopyBudget::payload(128, 128, 3);
++            if budget.allows(menu, 16384) {
++                budget.targets += 1;
++                budget.bytes += menu;
++            }
++        }
++        assert_eq!(budget.targets, 16);
++        assert!(!budget.allows(1, CopyBudget::LARGE_COPY - 1));
++        let race = CopyBudget::payload(256, 256, 3);
++        for _ in 0..8 {
++            assert!(budget.allows(race, 131072));
++            budget.targets += 1;
++            budget.bytes += race;
++        }
++        assert!(!budget.allows(race, 131072));
++        assert!(budget.bytes <= CopyBudget::BYTES);
++        let space = CopyBudget { targets: 1, bytes: 64 << 20 };
++        assert!(!space.allows(1, 16384));
++        assert!(space.allows(32 << 20, CopyBudget::LARGE_COPY));
++        assert!(!space.allows((32 << 20) + 1, CopyBudget::LARGE_COPY));
++    }
+ 
+     /// tables apart in any one entry, in its value or its step, by any
+     /// one bit, never share a hash, and the same entries always do.
+--- a/crates/zakuro-gpu/src/raster.rs
++++ b/crates/zakuro-gpu/src/raster.rs
+@@ -1103,23 +1103,22 @@
+     let mut clipped_away = 0u32;
+     let mut culled = 0u32;
+     const OUTSIDE: u32 = u32::MAX;
+-    // Keep source vertices separately from the emitted vertices. Vulkan
+-    // needs triangle-local copies because shared vertices can require
+-    // opposite quaternion signs in adjacent primitives.
+-    let mut source: Vec<Screen> = Vec::with_capacity(shaded.len());
++    // The original vertices occupy an immutable prefix. Slots refer to
++    // indices, so appending clipped or quaternion-adjusted vertices cannot
++    // invalidate them, even if the vector grows.
++    let mut placed: Vec<Screen> = Vec::with_capacity(shaded.len());
+     let slots: Vec<u32> = shaded
+         .iter()
+         .map(|vertex| match inside(vertex).then(|| to_window(vertex)).flatten() {
+             Some(screen) => {
+-                source.push(screen);
+-                source.len() as u32 - 1
++                placed.push(screen);
++                placed.len() as u32 - 1
+             }
+             None => OUTSIDE,
+         })
+         .collect();
+-    // Reuse source vertices for the common case. Only a triangle that needs
+-    // quaternion sign correction receives triangle-local copies.
+-    let mut placed = source.clone();
++    // Storage for clipping is allocated only for draws that need it.
++    let (mut polygon, mut clipped, mut screen) = (Vec::new(), Vec::new(), Vec::new());
+     let mut indices: Vec<u32> = Vec::with_capacity(triangles * 3);
+     let culls = |p: &Screen, q: &Screen, r: &Screen| {
+         let counter_clockwise = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0;
+@@ -1129,35 +1128,32 @@
+         let (a, b, c) = (at(ia), at(ib), at(ic));
+         let [sa, sb, sc] = [slots[a], slots[b], slots[c]];
+         if sa != OUTSIDE && sb != OUTSIDE && sc != OUTSIDE {
+-            let source_indices = [sa, sb, sc];
+-            let mut triangle = [
+-                source[sa as usize],
+-                source[sb as usize],
+-                source[sc as usize],
+-            ];
+-            let reference = triangle[0].quaternion_over_w;
+-            let opposite = [1usize, 2usize].map(|i| {
+-                (0..4)
+-                    .map(|component| reference[component] * triangle[i].quaternion_over_w[component])
+-                    .sum::<f32>() < 0.0
+-            });
+-            if culls(&triangle[0], &triangle[1], &triangle[2]) {
++            let (p, q, r) = (&placed[sa as usize], &placed[sb as usize], &placed[sc as usize]);
++            if culls(p, q, r) {
+                 culled += 1;
+-            } else if opposite.iter().any(|&needs_flip| needs_flip) {
++                continue;
++            }
++            // Shared vertices can require opposite quaternion signs in
++            // adjacent triangles. Copy only those triangles that need it.
++            let reference = p.quaternion_over_w;
++            let opposite = |v: &Screen| {
++                (0..4).map(|i| reference[i] * v.quaternion_over_w[i]).sum::<f32>() < 0.0
++            };
++            if opposite(q) || opposite(r) {
++                let mut triangle = [*p, *q, *r];
+                 align_quaternion(&reference, &mut triangle[1].quaternion_over_w);
+                 align_quaternion(&reference, &mut triangle[2].quaternion_over_w);
+                 let first = placed.len() as u32;
+                 placed.extend_from_slice(&triangle);
+                 indices.extend([first, first + 1, first + 2]);
+             } else {
+-                // Preserve normal indexed vertex reuse; do not expand
+-                // ordinary meshes to three new vertices per triangle.
+-                indices.extend(source_indices);
++                indices.extend([sa, sb, sc]);
+             }
+             continue;
+         }
+-        let polygon = clip_triangle([shaded[a], shaded[b], shaded[c]]);
+-        let screen: Vec<Screen> = polygon.iter().filter_map(to_window).collect();
++        clip_triangle_into([shaded[a], shaded[b], shaded[c]], &mut polygon, &mut clipped);
++        screen.clear();
++        screen.extend(polygon.iter().filter_map(to_window));
+         if screen.len() < 3 || screen.len() != polygon.len() {
+             clipped_away += 1;
+             continue;
+@@ -1449,20 +1445,18 @@
+ }
+ 
+ /// clips a triangle to the volume the PICA draws.
+-fn clip_triangle(mut triangle: [Vertex; 3]) -> Vec<Vertex> {
++fn clip_triangle_into(mut triangle: [Vertex; 3], polygon: &mut Vec<Vertex>, clipped: &mut Vec<Vertex>) {
+     triangle = triangle.map(held_in_range);
+-    // A quaternion and its negation describe the same orientation. Put
+-    // every vertex on the first vertex's hemisphere before clipping, or
+-    // edge interpolation can collapse opposite representations to zero.
+     align_triangle_quaternions(&mut triangle);
+-    let planes = CLIP_PLANES;
+-    if triangle.iter().all(inside) {
+-        return triangle.to_vec();
+-    }
+-
+-    let mut polygon = triangle.to_vec();
+-    for plane in planes {
+-        let mut clipped = Vec::with_capacity(polygon.len() + 1);
++    polygon.clear();
++    polygon.extend_from_slice(&triangle);
++    for plane in CLIP_PLANES {
++        // A plane with no outside vertices leaves the polygon unchanged,
++        // including its winding and the first vertex of the fan.
++        if polygon.iter().all(|v| plane(v) >= 0.0) {
++            continue;
++        }
++        clipped.clear();
+         for (i, current) in polygon.iter().enumerate() {
+             let next = &polygon[(i + 1) % polygon.len()];
+             let (d0, d1) = (plane(current), plane(next));
+@@ -1473,11 +1467,18 @@
+                 clipped.push(current.lerp(next, d0 / (d0 - d1)));
+             }
+         }
+-        polygon = clipped;
+-        if polygon.len() < 3 {
+-            return Vec::new();
+-        }
+-    }
++        if clipped.len() < 3 {
++            polygon.clear();
++            return;
++        }
++        std::mem::swap(polygon, clipped);
++    }
++}
++
++#[cfg(test)]
++fn clip_triangle(triangle: [Vertex; 3]) -> Vec<Vertex> {
++    let mut polygon = Vec::new();
++    clip_triangle_into(triangle, &mut polygon, &mut Vec::new());
+     polygon
+ }
+ 
+@@ -3425,12 +3426,14 @@
+ 
+ /// the vertices of each triangle out of count of them, for a list, a strip
+ /// (1) or a fan (2).
+-fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
+-    match topology {
+-        1 => (2..count).map(|i| if i % 2 == 0 { (i - 2, i - 1, i) } else { (i - 1, i - 2, i) }).collect(),
+-        2 => (2..count).map(|i| (0, i - 1, i)).collect(),
+-        _ => (0..count / 3).map(|t| (t * 3, t * 3 + 1, t * 3 + 2)).collect(),
+-    }
++fn assemble(topology: u32, count: usize) -> impl ExactSizeIterator<Item = (usize, usize, usize)> {
++    let triangles = if matches!(topology, 1 | 2) { count.saturating_sub(2) } else { count / 3 };
++    (0..triangles).map(move |t| match topology {
++        1 if t % 2 == 0 => (t, t + 1, t + 2),
++        1 => (t + 1, t, t + 2),
++        2 => (0, t + 1, t + 2),
++        _ => (t * 3, t * 3 + 1, t * 3 + 2),
++    })
+ }
+ 
+ /// assembles shaded vertices into triangles the way the primitive configuration
+@@ -3501,11 +3504,12 @@
+             // one memory holds as drawn is still the GPU's to copy, unless
+             // the unit reads smaller sizes after it, which memory has
+             let one_size = |texture: &DrawnTexture| level_count(registers, TEXTURE_UNIT_BASES[unit], texture.width, texture.height) == 1;
+-            *drawn = drawn_texture(registers, memory, unit)
+-                .filter(|texture| hardware.holds(texture) || (one_size(texture) && hardware.holds_unchanged(memory, texture)));
+-            if let Some(texture) = drawn {
+-                past[unit] = !hardware.covers(texture);
+-                continue;
++            if let Some(texture) = drawn_texture(registers, memory, unit) {
++                if let Some(full) = hardware.texture_coverage(memory, &texture, || one_size(&texture)) {
++                    *drawn = Some(texture);
++                    past[unit] = !full;
++                    continue;
++                }
+             }
+             for (addr, len) in texture_ranges(registers, memory, unit) {
+                 if let Err(error) = hardware.prepare_read(memory, addr, len) {
+@@ -3875,6 +3879,7 @@
+     /// one piece, as the linear heap and VRAM do, unless it is scattered.
+     #[derive(Clone)]
+     struct ConsoleMemory {
++        read_guard: Option<(u32,u32)>,
+         flat: Vec<u8>,
+         rest: HashMap<u32, u8>,
+         /// whether slice hands out the flat bytes.
+@@ -3883,7 +3888,7 @@
+ 
+     impl Default for ConsoleMemory {
+         fn default() -> ConsoleMemory {
+-            ConsoleMemory { flat: vec![0; 4 << 20], rest: HashMap::new(), whole: true }
++            ConsoleMemory { read_guard: None, flat: vec![0; 4 << 20], rest: HashMap::new(), whole: true }
+         }
+     }
+ 
+@@ -3895,6 +3900,7 @@
+     }
+ 
+     impl GpuMemory for ConsoleMemory {
++        fn guard(&mut self,addr:u32,len:u32) { self.read_guard = Some((addr,len)); }
+         fn read(&mut self, addr: u32, out: &mut [u8]) {
+             for (i, byte) in out.iter_mut().enumerate() {
+                 let at = addr + i as u32;
+@@ -4093,6 +4099,282 @@
+         let placement = place(&registers, &vertices, None, viewport(&registers).unwrap());
+         assert_eq!(placement.placed.len(), 3);
+         assert_eq!(placement.indices, [0, 1, 2]);
++    }
++
++    // Frozen v1.2.3 placement & clipping for differential tests only.
++    fn reference_assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
++        match topology {
++            1 => (2..count).map(|i| if i % 2 == 0 { (i - 2, i - 1, i) } else { (i - 1, i - 2, i) }).collect(),
++            2 => (2..count).map(|i| (0, i - 1, i)).collect(),
++            _ => (0..count / 3).map(|t| (t * 3, t * 3 + 1, t * 3 + 2)).collect(),
++        }
++    }
++
++    fn reference_clip_triangle(mut triangle: [Vertex; 3]) -> Vec<Vertex> {
++        triangle = triangle.map(held_in_range);
++        // A quaternion and its negation describe the same orientation. Put
++        // every vertex on the first vertex's hemisphere before clipping, or
++        // edge interpolation can collapse opposite representations to zero.
++        align_triangle_quaternions(&mut triangle);
++        let planes = CLIP_PLANES;
++        if triangle.iter().all(inside) {
++            return triangle.to_vec();
++        }
++
++        let mut polygon = triangle.to_vec();
++        for plane in planes {
++            let mut clipped = Vec::with_capacity(polygon.len() + 1);
++            for (i, current) in polygon.iter().enumerate() {
++                let next = &polygon[(i + 1) % polygon.len()];
++                let (d0, d1) = (plane(current), plane(next));
++                if d0 >= 0.0 {
++                    clipped.push(*current);
++                }
++                if (d0 >= 0.0) != (d1 >= 0.0) {
++                    clipped.push(current.lerp(next, d0 / (d0 - d1)));
++                }
++            }
++            polygon = clipped;
++            if polygon.len() < 3 {
++                return Vec::new();
++            }
++        }
++        polygon
++    }
++
++    fn reference_place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport: (f32, f32, f32, f32)) -> Placement {
++        // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 = strip,
++        // 2 = fan, 3 = whatever the geometry shader emitted, which is a list.
++        let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
++        // GPUREG_FACECULLING_CONFIG, 0 keeps everything, 1 keeps triangles
++        // wound clockwise and 2 counter-clockwise, as seen with y pointing up.
++        let cull_mode = registers[REG_FACE_CULLING] & 0x3;
++        // which of the vertices made each vertex of the draw is
++        let at = |i: usize| order.map_or(i, |order| order[i]);
++        let triangle_indices = reference_assemble(topology, order.map_or(shaded.len(), <[usize]>::len));
++        // on a buffer upside down the window's rows run from its top, and the
++        // triangles that turns over cull as they would the right way up
++        let flip = upside_down(registers).then(|| buffer_size(registers, viewport).1 as f32);
++        let to_window = |vertex: &Vertex| {
++            to_screen(vertex, viewport).map(|screen| match flip {
++                Some(height) => Screen { y: height - screen.y, ..screen },
++                None => screen,
++            })
++        };
++
++        let triangles = triangle_indices.len();
++        let mut clipped_away = 0u32;
++        let mut culled = 0u32;
++        const OUTSIDE: u32 = u32::MAX;
++        // Keep source vertices separately from the emitted vertices. Vulkan
++        // needs triangle-local copies because shared vertices can require
++        // opposite quaternion signs in adjacent primitives.
++        let mut source: Vec<Screen> = Vec::with_capacity(shaded.len());
++        let slots: Vec<u32> = shaded
++            .iter()
++            .map(|vertex| match inside(vertex).then(|| to_window(vertex)).flatten() {
++                Some(screen) => {
++                    source.push(screen);
++                    source.len() as u32 - 1
++                }
++                None => OUTSIDE,
++            })
++            .collect();
++        // Reuse source vertices for the common case. Only a triangle that needs
++        // quaternion sign correction receives triangle-local copies.
++        let mut placed = source.clone();
++        let mut indices: Vec<u32> = Vec::with_capacity(triangles * 3);
++        let culls = |p: &Screen, q: &Screen, r: &Screen| {
++            let counter_clockwise = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0;
++            cull_mode != 0 && (counter_clockwise != flip.is_some()) == (cull_mode == 1)
++        };
++        for (ia, ib, ic) in triangle_indices {
++            let (a, b, c) = (at(ia), at(ib), at(ic));
++            let [sa, sb, sc] = [slots[a], slots[b], slots[c]];
++            if sa != OUTSIDE && sb != OUTSIDE && sc != OUTSIDE {
++                let source_indices = [sa, sb, sc];
++                let mut triangle = [
++                    source[sa as usize],
++                    source[sb as usize],
++                    source[sc as usize],
++                ];
++                let reference = triangle[0].quaternion_over_w;
++                let opposite = [1usize, 2usize].map(|i| {
++                    (0..4)
++                        .map(|component| reference[component] * triangle[i].quaternion_over_w[component])
++                        .sum::<f32>() < 0.0
++                });
++                if culls(&triangle[0], &triangle[1], &triangle[2]) {
++                    culled += 1;
++                } else if opposite.iter().any(|&needs_flip| needs_flip) {
++                    align_quaternion(&reference, &mut triangle[1].quaternion_over_w);
++                    align_quaternion(&reference, &mut triangle[2].quaternion_over_w);
++                    let first = placed.len() as u32;
++                    placed.extend_from_slice(&triangle);
++                    indices.extend([first, first + 1, first + 2]);
++                } else {
++                    // Preserve normal indexed vertex reuse; do not expand
++                    // ordinary meshes to three new vertices per triangle.
++                    indices.extend(source_indices);
++                }
++                continue;
++            }
++            let polygon = reference_clip_triangle([shaded[a], shaded[b], shaded[c]]);
++            let screen: Vec<Screen> = polygon.iter().filter_map(to_window).collect();
++            if screen.len() < 3 || screen.len() != polygon.len() {
++                clipped_away += 1;
++                continue;
++            }
++            if culls(&screen[0], &screen[1], &screen[2]) {
++                culled += 1;
++                continue;
++            }
++            let first = placed.len() as u32;
++            placed.extend_from_slice(&screen);
++            for i in 1..screen.len() as u32 - 1 {
++                indices.extend([first, first + i, first + i + 1]);
++            }
++        }
++        Placement { placed, indices, triangles, clipped_away, culled }
++    }
++
++    // Compare every varying, including signed zeros and NaN payloads.
++    fn screen_bits(v: &Screen) -> [u32; 22] {
++        let [a, b, c, d] = v.color_over_w;
++        let [[e, f], [g, h], [i, j]] = v.texcoords_over_w;
++        let [k, l, m, n] = v.quaternion_over_w;
++        let [o, p, q] = v.view_over_w;
++        [v.x, v.y, v.z, v.inv_w, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, v.texcoord0_w_over_w].map(f32::to_bits)
++    }
++
++    fn deck_vertex(i: usize, z: f32, w: f32) -> Vertex {
++        let a = ((i * 43 + 13) % 103) as f32 / 51.0 - 1.0;
++        let b = ((i * 29 + 7) % 101) as f32 / 50.0 - 1.0;
++        Vertex {
++            clip: [a, b, z, w],
++            color: [a, b, a - b, a * b],
++            texcoords: [[a, b], [-a, -b], [b, a]],
++            quaternion: [a * 0.125, b * 0.125, 0.0, if i % 5 == 0 { -1.0 } else { 1.0 }],
++            view: [a + b, a - b, -a * b],
++            texcoord0_w: 1.0 + b,
++        }
++    }
++
++    #[test]
++    fn deck_cpu_clip_matches_reference() {
++        let cases = [
++            (-0.5, 1.0), (0.0, 1.0), (-0.0, 1.0), (-1.0, 1.0),
++            (0.0000005, 1.0), (-1.000005, 1.0), (0.5, 1.0), (-1.1, 1.0),
++            (-0.5, -0.5), (0.0, 0.0), (-0.000005, 0.00001), (-0.000005, 0.000009),
++            (f32::NAN, 1.0), (-0.5, f32::NAN), (f32::INFINITY, 1.0),
++        ];
++        let (mut output, mut spare) = (Vec::new(), Vec::new());
++        for (i, &a) in cases.iter().enumerate() {
++            for (j, &b) in cases.iter().enumerate() {
++                for (k, &c) in cases.iter().enumerate() {
++                    let tri = [deck_vertex(i, a.0, a.1), deck_vertex(j + 1, b.0, b.1), deck_vertex(k + 3, c.0, c.1)];
++                    let expected = reference_clip_triangle(tri);
++                    clip_triangle_into(tri, &mut output, &mut spare);
++                    assert_eq!(output.len(), expected.len(), "polygon size {i}/{j}/{k}");
++                    for (left, right) in output.iter().zip(&expected) {
++                        // Rust floating arithmetic may choose either NaN sign or payload.
++                        // Preserve exact bit comparisons for every non-NaN, signed zeros included.
++                        for (a, b) in vertex_bits(left).into_iter().zip(vertex_bits(right)) {
++                            if f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan() { continue; }
++                            assert_eq!(a,b,"clipping {i}/{j}/{k}");
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    fn deck_compare_placement(registers: &[u32], vertices: &[Vertex], order: Option<&[usize]>) {
++        let vp = (-7.0, 3.0, 400.0, 240.0);
++        let reference = reference_place(registers, vertices, order, vp);
++        let result = place(registers, vertices, order, vp);
++        assert_eq!(result.triangles, reference.triangles);
++        assert_eq!(result.culled, reference.culled);
++        assert_eq!(result.clipped_away, reference.clipped_away);
++        assert_eq!(result.indices, reference.indices);
++        assert_eq!(result.placed.len(), reference.placed.len());
++        for (i, (a, b)) in result.placed.iter().zip(&reference.placed).enumerate() {
++            assert_eq!(screen_bits(a), screen_bits(b), "placement {i}");
++        }
++    }
++
++    #[test]
++    fn deck_cpu_place_matches_reference() {
++        let mut registers = target_registers();
++        let data: Vec<_> = (0..97).map(|i| {
++            let (z,w) = match i % 11 {
++                1 => (0.75, 1.0),
++                2 => (-1.5, 1.0),
++                3 => (-0.75, -1.0),
++                4 => (-0.000004, 0.00001),
++                6 => (-1.000005, 1.0),
++                _ => (-0.3, 1.0),
++            };
++            deck_vertex(i, z, w)
++        }).collect();
++        let order: Vec<_> = (0..255).map(|i| (i * 17 + i * i) % data.len()).collect();
++        for topology in 0..4 {
++            registers[REG_PRIMITIVE_CONFIG] = topology << 8;
++            for cull in 0..4 {
++                registers[REG_FACE_CULLING] = cull;
++                for flip in 0..2 {
++                    registers[REG_FRAMEBUFFER_DIMENSIONS] = 400 | (239 << 12) | (flip << 24);
++                    for n in [0, 1, 2, 3, 4, 17, 58, 97] {
++                        deck_compare_placement(&registers, &data[..n], None);
++                    }
++                    deck_compare_placement(&registers, &data, Some(&order));
++                }
++            }
++        }
++    }
++
++    // Isolate placement only. Alternate test order and report medians, with
++    // no timing assertion on a shared machine.
++    #[test]
++    #[ignore = "opt-in synthetic CPU placement microbenchmark"]
++    fn deck_cpu_place_bench() {
++        use std::{hint::black_box, time::Instant};
++        let registers = target_registers();
++        let vp = (0.0, 0.0, 400.0, 240.0);
++        for case in ["inside", "crossing", "outside"] {
++            let data: Vec<_> = (0..3072).map(|i| {
++                let z = match case {
++                    "outside" => 0.6,
++                    "crossing" if i % 3 == 0 => 0.6,
++                    _ => -0.5,
++                };
++                deck_vertex(i, z, 1.0)
++            }).collect();
++            deck_compare_placement(&registers, &data, None);
++            let measure = |new: bool| {
++                let start = Instant::now();
++                for _ in 0..12 {
++                    let data = black_box(data.as_slice());
++                    let regs = black_box(registers.as_slice());
++                    let draw = if new { place(regs, data, None, vp) } else { reference_place(regs, data, None, vp) };
++                    black_box(draw);
++                }
++                start.elapsed().as_secs_f64() * 1e6 / 12.0
++            };
++            let (mut before, mut after) = ([0.0; 7], [0.0; 7]);
++            for i in 0..7 {
++                if i % 2 == 0 {
++                    before[i] = measure(false);
++                    after[i] = measure(true);
++                } else {
++                    after[i] = measure(true);
++                    before[i] = measure(false);
++                }
++            }
++            before.sort_by(f64::total_cmp);
++            after.sort_by(f64::total_cmp);
++            println!("CPU placement {case}: 1024 triangles, median us/draw old={:.2} new={:.2}", before[3], after[3]);
++        }
+     }
+ 
+     #[test]
+@@ -6822,6 +7104,291 @@
+         }
+     }
+ 
++    /// A partial clear must leave the opposite end of the copied color
++    /// surface visible on the first guest CPU read, before a full flush.
++    #[cfg(feature = "vulkan")]
++    #[test]
++    fn texture_copy_guard_survives_partial_fill() {
++        const OUTPUT: u32 = 0x10_0000;
++        const TILE: u32 = 8 * 8 * 4;
++        let mut registers = target_registers();
++        sized(&mut registers, 8, 16);
++        for scale in [1, 3] {
++            let mut hardware = hardware::Hardware::new().expect("Vulkan required for this test");
++            assert_eq!(hardware.set_scale(scale), scale);
++            hardware.enable_test_stats();
++            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
++            let mut memory = ConsoleMemory::default();
++            for filled_row in [0_u32, 1] {
++                let keep = OUTPUT + (1 - filled_row) * TILE;
++                let clear = OUTPUT + filled_row * TILE;
++                // Different colors on the second pass rule out an old read-back.
++                let (color, expected): (Vec4, [u8; 4]) = if filled_row == 0 {
++                    (RED, [255, 0, 0, 255])
++                } else {
++                    (GREEN, [0, 255, 0, 255])
++                };
++                rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, color));
++                let hardware = resources.hardware.as_mut().unwrap();
++                let copy = hardware::TileCopy {
++                    input: COLOR,
++                    output: OUTPUT,
++                    size: TILE * 2,
++                    input_line: (0, 0),
++                    output_line: (0, 0),
++                };
++                assert!(hardware.texture_copy(&mut memory, &copy).unwrap());
++                assert_eq!(memory.read_guard, Some((OUTPUT, 2 * TILE)));
++                let fill = [0x33; TILE as usize];
++                hardware.before_fill(&mut memory, clear, TILE, 4).unwrap();
++                memory.write(clear, &fill);
++                hardware.filled(clear, &fill).unwrap();
++                let _ = hardware.take_gpu_stats();
++                hardware.sync_depth(&mut memory, keep, 4).unwrap();
++                let mut out = [0u8; TILE as usize];
++                memory.read(keep, &mut out);
++                assert!(out.as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == expected));
++                memory.read(clear, &mut out);
++                assert_eq!(out, fill);
++                let first = hardware.take_gpu_stats();
++                assert_eq!((first.writebacks, first.color, first.depth), (1, 1, 0));
++                assert_eq!(first.readback_bytes, u64::from(TILE * 2));
++                assert_eq!(first.copy_targets, 1);
++                assert!(first.surfaces >= 2);
++                let payload = if scale == 1 { 1024 } else { 5632 };
++                assert_eq!(first.copy_bytes, payload);
++                assert_eq!(
++                    hardware.take_gpu_stats(),
++                    crate::GpuStats { surfaces: first.surfaces, copy_targets: 1, copy_bytes: payload, ..Default::default() }
++                );
++            }
++            resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
++        }
++    }
++
++    /// A request beyond the target cap falls back before any state changes.
++    /// Existing destinations can still be reused, even with no free slot.
++    #[cfg(feature = "vulkan")]
++    #[test]
++    fn texture_copy_reuses_at_budget_and_falls_back_for_new_targets() {
++        const OUTPUT: u32 = 0x10_0000;
++        let mut hardware = hardware::Hardware::new().expect("Vulkan required for this test");
++        hardware.enable_test_stats();
++        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
++        let mut memory = ConsoleMemory::default();
++        let mut registers = target_registers();
++        registers[REG_DEPTH_COLOR_MASK] |= 1 << 12;
++        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
++        let hardware = resources.hardware.as_mut().unwrap();
++        let copy = |i: u32| hardware::TileCopy {
++            input: COLOR,
++            output: OUTPUT + i * 256,
++            size: 256,
++            input_line: (0, 0),
++            output_line: (0, 0),
++        };
++        let original = hardware.take_gpu_stats().surfaces;
++        for i in 0..16 {
++            assert!(hardware.texture_copy(&mut memory, &copy(i)).unwrap());
++        }
++        assert!(!hardware.texture_copy(&mut memory, &copy(16)).unwrap());
++        assert!(hardware.texture_copy(&mut memory, &copy(0)).unwrap());
++        let sample = hardware.take_gpu_stats();
++        assert_eq!((sample.surfaces, sample.copy_targets, sample.budget_misses), (original + 16, 16, 1));
++        hardware.flush(&mut memory).unwrap();
++        let sample = hardware.take_gpu_stats();
++        assert_eq!((sample.writebacks, sample.color, sample.depth), (1, 17, 1));
++        assert_eq!(sample.readback_bytes, 17 * 256 + 8 * 8 * 5);
++        assert_eq!(sample.budget_misses, 0);
++        let mut bytes = [0xffu8; 256];
++        memory.read(copy(16).output, &mut bytes);
++        assert_eq!(bytes, [0u8; 256]);
++    }
++
++    #[cfg(feature="vulkan")]
++    #[test]
++    fn texture_copy_depth_tiles_match_full_readback_and_preserve_guards(){
++        const OUT:u32=0x100000;
++        for scale in [1,2,3] {
++            let mut hw=hardware::Hardware::new().expect("Vulkan required for this test");
++            assert_eq!(hw.set_scale(scale),scale);
++            hw.enable_test_stats();
++            let mut res=Resources{hardware:Some(hw),..Default::default()};
++            let mut mem=ConsoleMemory::default();
++            let mut regs=target_registers();
++            sized(&mut regs,32,24);
++            regs[REG_DEPTH_COLOR_MASK]|=1<<12;
++            regs[REG_DEPTHMAP_ENABLE]=1;
++            regs[REG_VIEWPORT_DEPTH_RANGE]=float24(-1.);
++            regs[REG_STENCIL_TEST]=(1<<4)|(0xff<<8)|(0xa5<<16);
++            regs[REG_STENCIL_OP]=2<<8;
++            let make=|input,output|hardware::TileCopy{input,output,size:256,input_line:(256,0),output_line:(256,0)};
++            for z in [-0.20,-0.45]{
++                let mut v=cover(z,RED);
++                v[1].clip[2]=z-0.42;
++                v[2].clip[2]=z-0.1;
++                rasterize_shaded(&regs,&mut mem,&mut res,&v);
++                let hw=res.hardware.as_mut().unwrap();
++                assert!(!hw.texture_copy(&mut mem,&make(DEPTH+16,OUT)).unwrap());
++                assert!(!hw.texture_copy(&mut mem,&make(DEPTH,COLOR)).unwrap());
++                assert!(!hw.texture_copy(&mut mem,&make(DEPTH,DEPTH+256)).unwrap());
++                let _ = hw.take_gpu_stats();
++                let mut old=[0u8;3072];
++                mem.read(DEPTH,&mut old);
++                for tile in 0..12 {
++                    let taken=hw.texture_copy(&mut mem,&make(DEPTH+tile*256,OUT+tile*256)).unwrap();
++                    assert_eq!(taken,scale!=2,"scale={scale} tile={tile}");
++                }
++                let stats=hw.take_gpu_stats();
++                let count=if scale==2{0}else{12};
++                assert_eq!(stats.depth_tiles,count);
++                let bytes = count * 320;
++                assert!(stats.readback_bytes == bytes || stats.readback_bytes == bytes*u64::from(scale*scale));
++                let mut tmp=[0u8;3072];
++                mem.read(DEPTH,&mut tmp);
++                assert_eq!(tmp,old);
++                hw.sync_depth(&mut mem,DEPTH+512,4).unwrap();
++                mem.read(DEPTH,&mut tmp);
++                assert_ne!(tmp,old);
++                assert!(tmp.chunks_exact(4).any(|p|p[3]==0xa5));
++                if scale!=2{
++                    let mut out=[0u8;3072];
++                    mem.read(OUT,&mut out);
++                    assert_eq!(out.iter().zip(tmp).position(|(a,b)|*a!=b),None,"scale={scale}");
++                }
++            }
++            res.hardware.as_mut().unwrap().flush(&mut mem).unwrap();
++        }
++    }
++
++    /// a texture copy of whole tiles out of a buffer drawn on the GPU leaves the same bytes as the CPU's,
++    /// cropped, w/ gaps after the lines on either side, in one run and at a scale,
++    /// and copies that aren't whole tiles stay the CPU's
++    #[cfg(feature = "vulkan")]
++    #[test]
++    fn texture_copies_on_the_gpu_match_the_cpu() {
++        use crate::format::ColorFormat::*;
++        const OUTPUT: u32 = 0x10_0000;
++        // 8 tiles across, 4 rows of them
++        const WIDTH: u32 = 64;
++        const HEIGHT: u32 = 32;
++        let mut seed = 5u32;
++        let mut random = move || {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (seed >> 8) as f32 / (1 << 24) as f32
++        };
++        for scale in [1, 2, 3] {
++            // Keep each format below the intentional 16-target small-copy cap.
++            for format in [Rgba8, Rgb565] {
++                let mut hardware = hardware::Hardware::new().expect("Vulkan required for this test");
++                assert_eq!(hardware.set_scale(scale),scale);
++                eprintln!("Vulkan texture copy test scale {scale}");
++                let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
++                let mut registers = target_registers();
++                registers[REG_VIEWPORT_WIDTH] = float24(WIDTH as f32 / 2.0);
++                registers[REG_VIEWPORT_HEIGHT] = float24(HEIGHT as f32 / 2.0);
++                registers[REG_FRAMEBUFFER_DIMENSIONS] = WIDTH | ((HEIGHT - 1) << 12) | 1 << 24;
++                registers[REG_COLOR_BUFFER_FORMAT] = format.color_buffer_raw() << 16;
++                // out of the color buffer's way
++                registers[REG_DEPTH_BUFFER_ADDRESS] = 0x8_0000 >> 3;
++                let tile = 64 * format.bytes_per_pixel() as u32;
++                let row = 8 * tile;
++                // where it starts, the size, the input's line and gap, the output's, all in bytes
++                let cases = [
++                    // 4 tiles from the 3rd, 2 rows of tiles from the 2nd
++                    (COLOR + row + 2 * tile, 8 * tile, (4 * tile, 4 * tile), (4 * tile, 0)),
++                    // into lines w/ gaps after them
++                    (COLOR, 12 * tile, (3 * tile, 5 * tile), (3 * tile, 2 * tile)),
++                    // one run
++                    (COLOR, 4 * row, (0, 0), (0, 0)),
++                    // Packed runs from nonzero tile columns including the final one.
++                    (COLOR + 7 * tile, 3 * row, (0, 0), (0, 0)),
++                    (COLOR + row + tile, 2 * row, (0, 0), (0, 0)),
++                    (COLOR + 4 * tile, 2 * row, (0, 0), (0, 0)),
++                    // packed output keeps the gaps on the input side
++                    (COLOR + row, 4 * tile, (2 * tile, 6 * tile), (0, 0)),
++                    // packed input keeps the gaps on the output side, even with zero input width
++                    (COLOR + row, 2 * row, (0, 0), (row, 2 * tile)),
++                    // a meaningless width on a contiguous side must not change its stride
++                    (COLOR + row, 2 * row, (tile, 0), (row, 2 * tile)),
++                    // whole rows of tiles into longer lines
++                    (COLOR + row, 3 * row, (row, 0), (row, 2 * tile)),
++                ];
++                let gap = |(line, skip): (u32, u32)| line / 16 | (skip / 16) << 16;
++                for (input, size, input_line, output_line) in cases {
++                    let lines = if output_line.1 == 0 { 1 } else { size / output_line.0 };
++                    let len = (size + lines * output_line.1) as usize + 512;
++                    let before: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
++                    let mut memory = ConsoleMemory::default();
++                    memory.write(OUTPUT, &before);
++                    // rectangles on the console's pixels, so scaled up each pixel is all one color and comes back the same
++                    // from either buffer, edges across them come back as whichever sample the blit lands on
++                    for cell in 0..(WIDTH / 4) * (HEIGHT / 4) {
++                        let color = [random(), random(), random(), 1.0];
++                        let x = (cell % (WIDTH / 4) * 4) as f32;
++                        let y = (cell / (WIDTH / 4) * 4) as f32;
++                        let (w,h) = (4.0,4.0);
++                        let at = |x: f32, y: f32| Vertex {
++                            clip: [x / (WIDTH as f32 / 2.0) - 1.0, y / (HEIGHT as f32 / 2.0) - 1.0, -0.5, 1.0],
++                            color,
++                            texcoords: [[0.0; 2]; 3],
++                            quaternion: [0.0, 0.0, 0.0, 1.0],
++                            view: [0.0; 3],
++                            texcoord0_w: 1.0,
++                        };
++                        let (x1, y1) = ((x + w).min(WIDTH as f32), (y + h).min(HEIGHT as f32));
++                        rasterize_shaded(&registers, &mut memory, &mut resources, &[at(x, y), at(x1, y), at(x, y1)]);
++                        rasterize_shaded(&registers, &mut memory, &mut resources, &[at(x1, y), at(x1, y1), at(x, y1)]);
++                    }
++                    let hardware = resources.hardware.as_mut().unwrap();
++                    let copy = hardware::TileCopy { input, output: OUTPUT, size, input_line, output_line };
++                    assert!(hardware.texture_copy(&mut memory, &copy).unwrap(), "{format:?} at {input:X}, scale {scale}, {input_line:?} {output_line:?} size={size}");
++                    assert!(memory.read_guard.is_some_and(|(at,bytes)| at==OUTPUT && bytes>=size));
++                    hardware.sync_depth(&mut memory, OUTPUT, 4).unwrap();
++                    let mut visible = vec![0u8; len];
++                    memory.read(OUTPUT,&mut visible);
++                    hardware.flush(&mut memory).unwrap();
++                    // the CPU's from what the GPU drew
++                    let mut cpu = memory.clone();
++                    cpu.write(OUTPUT, &before);
++                    crate::Gpu::new().texture_copy(&mut cpu, input, OUTPUT, size, gap(input_line), gap(output_line));
++                    let (mut a, mut b) = (vec![0u8; len], vec![0u8; len]);
++                    cpu.read(OUTPUT, &mut a);
++                    memory.read(OUTPUT, &mut b);
++                    assert!(a == visible,"guest read before flush differs at {input:X}, scale {scale}");
++                    assert!(a == b, "{format:?} at {input:X}, lines {input_line:?} into {output_line:?}, scale {scale}");
++                    let colors: std::collections::HashSet<&[u8]> = a[..size as usize].chunks(format.bytes_per_pixel()).collect();
++                    assert!(colors.len() > 8, "only {} colors", colors.len());
++                }
++                // parts of tiles, lines of another length, and a start inside a tile, out of a buffer just drawn
++                let mut memory = ConsoleMemory::default();
++                rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
++                let hardware = resources.hardware.as_mut().unwrap();
++                for (input, input_line, output_line) in [
++                    (COLOR, (tile / 2, row - tile / 2), (tile / 2, 0)),
++                    (COLOR, (4 * tile, 4 * tile), (2 * tile, tile)),
++                    (COLOR, (4 * tile, 4 * tile), (0, tile)),
++                    (COLOR, (0, tile), (4 * tile, 0)),
++                    (COLOR + 16, (4 * tile, 4 * tile), (4 * tile, 0)),
++                ] {
++                    let copy = hardware::TileCopy { input, output: OUTPUT, size: 4 * tile, input_line, output_line };
++                    assert!(!hardware.texture_copy(&mut memory, &copy).unwrap(), "{format:?} {input_line:?} into {output_line:?}");
++                }
++                // A wrapped final row must be fully in bounds; avoid
++                // self-overlap even when it only affects the extra source row.
++                for (input, output) in [(COLOR + tile, OUTPUT), (COLOR + 7 * tile, COLOR + 3 * row)] {
++                    let copy = hardware::TileCopy { input, output, size: if output == OUTPUT {4 * row} else {3 * row},
++                        input_line: (0, 0), output_line: (0, 0) };
++                    assert!(!hardware.texture_copy(&mut memory, &copy).unwrap());
++                }
++                // which the GPU would've taken whole
++                let copy = hardware::TileCopy { input: COLOR, output: OUTPUT, size: 16 * tile, input_line: (4 * tile, 4 * tile), output_line: (4 * tile, 0) };
++                assert!(hardware.texture_copy(&mut memory, &copy).unwrap());
++                hardware.flush(&mut memory).unwrap();
++            }
++        }
++    }
++
+     /// the triangles assemble_into puts down are assemble's, for a list,
+     /// a strip and a fan of any length, each through the vertex it names.
+     #[test]
+@@ -6831,7 +7398,7 @@
+                 let mut indices = vec![99];
+                 assemble_into(topology, count, |i| 100 + i as u32, &mut indices);
+                 let triangles: Vec<u32> =
+-                    assemble(topology, count).into_iter().flat_map(|(a, b, c)| [a, b, c].map(|i| 100 + i as u32)).collect();
++                    assemble(topology, count).flat_map(|(a, b, c)| [a, b, c].map(|i| 100 + i as u32)).collect();
+                 assert_eq!(indices, triangles, "topology {topology}, {count} vertices");
+             }
+         }
+--- a/crates/zakuro/src/lib.rs
++++ b/crates/zakuro/src/lib.rs
+@@ -531,6 +531,10 @@
+         }
+     }
+     let elapsed = start.elapsed();
++    if std::env::var_os("MK7_PROFILE").is_some() {
++        let (mode,n,a,us,sync,worst) = system.gpu.take_tile_stats();
++        println!("MK7 GPU Copy={mode} requests={n} accelerated={a} us={us} sync_us={sync} worst_us={worst}");
++    }
+     println!("{outcome:?} after {ran} frames in {elapsed:.2?}");
+     println!(
+         "{:.1} MIPS, {}",
+@@ -547,6 +551,7 @@
+ 
+ /// a game being played.
+ struct Running {
++    bench: Option<DeckBench>,
+     system: System,
+     path: PathBuf,
+     name: String,
+@@ -576,7 +581,16 @@
+ }
+ 
+ impl Running {
+-    fn new(system: System, path: PathBuf, name: String) -> Running {
++    fn new(mut system: System, path: PathBuf, name: String) -> Running {
++        // The Deck test borrows the original library read-only. Hints would
++        // otherwise be saved alongside that library, including on drop.
++        if std::env::var_os("MK7_REPORT").is_some() && std::env::var("MK7_PROFILE").as_deref() == Ok("1") {
++            system.hints = None;
++        }
++        let mut bench = DeckBench::start();
++        if let Some(b) = &mut bench {
++            b.mode_a = system.gpu.take_tile_stats().0;
++        }
+         let now = Instant::now();
+         let last_draw_calls = system.gpu.draw_calls;
+         let last_vertices = system.gpu.vertices_drawn;
+@@ -586,6 +600,7 @@
+             ..menus::Performance::default()
+         };
+         Running {
++            bench,
+             system,
+             path,
+             name,
+@@ -609,6 +624,31 @@
+         }
+     }
+ 
++    /// Begin a fresh window after a switch, a pause, or a speed change.
++    /// Discard the partial window, including all counters of the old mode.
++    fn reset_deck_window(&mut self, phase: Option<bool>) {
++        let Some(bench) = &mut self.bench else { return };
++        let now = Instant::now();
++        bench.phase = phase;
++        bench.mode_a = self.system.gpu.take_tile_stats().0;
++        let _ = self.system.gpu.take_gpu_stats();
++        bench.last_present = None;
++        bench.last_top = self.system.gpu.framebuffers[0].address_left();
++        bench.cpu = DeckCpu::read(&self.system);
++        bench.interval = DeckInterval::default();
++        self.frame_times_ms.clear();
++        self.counting_since = now;
++        self.last_frame_at = now;
++        self.frames = 0;
++        self.emulation_time = Duration::ZERO;
++        self.sampled_draw_calls = 0;
++        self.sampled_vertices = 0;
++        self.sampled_gpu_busy = Duration::ZERO;
++        self.last_draw_calls = self.system.gpu.draw_calls;
++        self.last_vertices = self.system.gpu.vertices_drawn;
++        self.last_gpu_busy = self.system.gpu.busy;
++    }
++
+     fn count_frame(&mut self, emulation_time: Duration) {
+         let now = Instant::now();
+         let frame_ms = now.saturating_duration_since(self.last_frame_at).as_secs_f32() * 1000.0;
+@@ -629,7 +669,20 @@
+         self.last_gpu_busy = self.system.gpu.busy;
+ 
+         self.frames += 1;
+-        let elapsed = self.counting_since.elapsed();
++        if let Some(bench) = &mut self.bench {
++            let top = self.system.gpu.framebuffers[0].address_left();
++            if top != 0 && bench.last_top != 0 && top != bench.last_top {
++                bench.interval.swaps += 1;
++            }
++            bench.last_top = top;
++            // Count the current presentation or skip before closing this window.
++            return;
++        }
++        self.finish_sample(now);
++    }
++
++    fn finish_sample(&mut self, now: Instant) {
++        let elapsed = now.saturating_duration_since(self.counting_since);
+         if elapsed >= Duration::from_millis(500) {
+             let mut times: Vec<f32> = self.frame_times_ms.iter().copied().collect();
+             times.sort_by(f32::total_cmp);
+@@ -657,6 +710,14 @@
+                 frame_times_ms,
+                 frame_times_len,
+             };
++            if let Some(bench) = &mut self.bench {
++                let stat = self.system.gpu.take_tile_stats();
++                self.performance.presented_fps = bench.interval.shown as f32 / elapsed.as_secs_f32();
++                let cpu = DeckCpu::read(&self.system);
++                bench.interval.interpreted_pct = cpu.percent_since(bench.cpu);
++                bench.cpu = cpu;
++                bench.sample(self.performance,self.frame,self.frames,stat,self.system.gpu.take_gpu_stats());
++            }
+             self.frames = 0;
+             self.counting_since = now;
+             self.emulation_time = Duration::ZERO;
+@@ -743,7 +804,7 @@
+     paused: bool,
+     /// Tab is held down, for fast forward.
+     fast_forward_key: bool,
+-    /// F4 toggles fast forward without having to hold a key or trigger.
++    /// Shift+F4 in the Deck test, F4 elsewhere, toggles fast forward without having to hold a key or trigger.
+     fast_forward_toggle: bool,
+     /// the game runs as fast as it can, its sound left out.
+     fast_forwarding: bool,
+@@ -820,6 +881,24 @@
+ /// unshown before it.
+ fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool {
+     playing && behind && waits && skipped < MAX_SKIPPED
++}
++
++// Only veto an existing skip. This does not change application deadlines,
++// simulation speed, or the choice of swapchain. A slow guest frame or a
++// blocking present can itself exceed this threshold.
++// Do not drop a slightly late frame. A single catch-up skip is allowed
++// only after two full frames of debt, with a recent successful submission.
++// One slow readback can push the deadline past the first frame; skipping
++// the cheap presentation on every other frame was too costly visually.
++const DECK_SHOW_AFTER: Duration = Duration::from_nanos(FRAME_TIME.as_nanos() as u64 * 3 / 2);
++
++fn deck_prevent_skip(
++    enabled: bool, playing: bool, emulated: bool, fast: bool, uncapped: bool,
++    interpolating: bool, would_skip: bool, since_present: Duration,
++    debt: Duration, prior_skips: u32,
++) -> bool {
++    enabled && playing && emulated && !fast && !uncapped && !interpolating && would_skip
++        && (debt < FRAME_TIME * 2 || prior_skips != 0 || since_present >= DECK_SHOW_AFTER)
+ }
+ 
+ /// advance the guest at its normal 3DS frame deadline, or faster only for
+@@ -1690,6 +1769,21 @@
+         self.apply_layout();
+     }
+ 
++    fn toggle_deck_test(&mut self) {
++        if self.menus.over_game() || self.paused || self.game.is_none() { return; }
++        let game = self.game.as_mut().unwrap();
++        let enabled = game.system.gpu.switch_tile_copy();
++        self.skipped = 0;
++        let phase = game.bench.as_ref().and_then(|b| b.phase);
++        game.reset_deck_window(phase);
++        let now = Instant::now();
++        if let Some(bench) = &mut game.bench { bench.mark(enabled,game.frame); }
++        self.menus.toast = Some((String::from(if enabled { "Test A  ·  V4 optimisée" } else { "Test B  ·  Copie et cadence d’origine" }),now));
++        if game.bench.as_ref().is_none_or(|b| b.file.is_none()) {
++            self.menus.toast = Some((format!("Test {}  ·  Rapport indisponible",if enabled{"A"}else{"B"}),now));
++        }
++    }
++
+     fn key(&mut self, event: KeyEvent, consumed: bool) {
+         let pressed = event.state == ElementState::Pressed;
+         let PhysicalKey::Code(code) = event.physical_key else { return };
+@@ -1727,6 +1821,10 @@
+                         format!("Sound {}", if self.settings.mute { "muted" } else { "unmuted" }),
+                         Instant::now(),
+                     ));
++                }
++                KeyCode::F4 if !self.modifiers.shift_key() && self.game.is_some() && std::env::var_os("MK7_REPORT").is_some() => {
++                    self.toggle_deck_test();
++                    return;
+                 }
+                 KeyCode::F4 if self.game.is_some() => {
+                     self.fast_forward_toggle = !self.fast_forward_toggle;
+@@ -1866,6 +1964,10 @@
+                 }
+                 self.menus.rebinding_wheel = None;
+                 self.apply_settings();
++            } else if button == gilrs::Button::LeftThumb && self.game.is_some()
++                && std::env::var_os("MK7_REPORT").is_some()
++                && self.settings.pad.map().iter().all(|&(_, bound)| bound != button) {
++                self.toggle_deck_test();
+             } else if button == gilrs::Button::Mode && self.game.is_some() {
+                 self.menus.menu_open = !self.menus.menu_open;
+                 self.keyboard.release();
+@@ -2783,6 +2885,13 @@
+             }
+         }
+         let unlocked_presentation = uncapped_presentation(self.settings.unlocked_fps, fast);
++        if let Some(game) = &mut self.game {
++            let phase = playing.then_some(fast);
++            if game.bench.as_ref().is_some_and(|b| b.phase != phase) {
++                game.reset_deck_window(phase);
++                self.skipped = 0;
++            }
++        }
+         let emulated = should_emulate(playing, fast, Instant::now() >= self.next_frame);
+         if emulated {
+             let start = Instant::now();
+@@ -2808,7 +2917,9 @@
+         // in mailbox mode, shows them all, a game that could not keep up
+         // showed a fifth of its frames. fast forward shows them at the
+         // console's frame rate, waiting on the display for no more
+-        let behind = Instant::now() > self.next_frame;
++        let decision = Instant::now();
++        let debt = decision.saturating_duration_since(self.next_frame);
++        let behind = !debt.is_zero();
+         let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+         let unshown = if unlocked_presentation {
+             false
+@@ -2817,12 +2928,26 @@
+         } else {
+             skips_showing(playing, behind, waits, self.skipped)
+         };
++        let guarded = self.game.as_ref().is_some_and(|game| {
++            game.bench.as_ref().is_some_and(|b| {
++                deck_prevent_skip(
++                    b.mode_a && b.guard_enabled, playing, emulated, fast, unlocked_presentation,
++                    game.system.gpu.interpolates(), unshown,
++                    b.last_present.map_or(Duration::MAX, |t| decision.saturating_duration_since(t)),
++                    debt, self.skipped,
++                )
++            })
++        });
++        let unshown = unshown && !guarded;
++        let mut submitted = false;
++        let mut present_time = Duration::ZERO;
+         if unshown {
+             self.skipped += 1;
+         } else {
+             self.skipped = 0;
+             let start = Instant::now();
+-            self.present(event_loop);
++            submitted = self.present(event_loop);
++            present_time = start.elapsed();
+             // the next one a frame later, or right away after falling
+             // behind, at the console's rate on average
+             self.next_shown = if unlocked_presentation {
+@@ -2834,12 +2959,39 @@
+             self.shown += 1;
+         }
+ 
++        if playing {
++            if let Some(game) = &mut self.game {
++                if let Some(bench) = &mut game.bench {
++                    let now = Instant::now();
++                    // Track uncapped repeats, too. Never credit a failed or
++                    // out-of-date presentation as an image sent to the display.
++                    if emulated {
++                        bench.interval.max_debt = bench.interval.max_debt.max(debt);
++                    }
++                    if submitted {
++                        if let Some(last) = bench.last_present.replace(now) {
++                            bench.interval.gap(now.saturating_duration_since(last));
++                        }
++                    } else if !unshown {
++                        // Retry on the next frame after a failed submit.
++                        bench.last_present = None;
++                    }
++                    bench.interval.record(unshown, submitted, guarded, present_time);
++                    if emulated {
++                        game.finish_sample(now);
++                    }
++                }
++            }
++        }
++
+         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
+             let shown = self.shown as f32 / self.last_title_update.elapsed().as_secs_f32();
+             self.shown = 0;
+             self.last_title_update = Instant::now();
+             if let Some(game) = &mut self.game {
+-                game.performance.presented_fps = shown;
++                if game.bench.is_none() {
++                    game.performance.presented_fps = shown;
++                }
+                 let Spent { emulating, showing } = std::mem::take(&mut self.spent);
+                 log::debug!(
+                     target: "zakuro::fps",
+@@ -3296,7 +3448,7 @@
+         overlay
+     }
+ 
+-    fn present(&mut self, event_loop: &ActiveEventLoop) {
++    fn present(&mut self, event_loop: &ActiveEventLoop) -> bool {
+         let overlay = self.interface(event_loop);
+         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
+         // the right eye's picture only while the 3D shows
+@@ -3314,7 +3466,8 @@
+             None => (blank(Screen::Top), blank(Screen::Bottom), None),
+         };
+         let right = right.unwrap_or_else(|| blank(Screen::Top));
+-        let Some(backend) = &mut self.backend else { return };
++        let Some(backend) = &mut self.backend else { return false };
++        if matches!(backend, Backend::None) { return false; }
+         let (((top, top_width, top_height), top_gpu), ((bottom, bottom_width, bottom_height), bottom_gpu)) = (top, bottom);
+         let ((right, right_width, right_height), right_gpu) = right;
+         let result = backend.present(
+@@ -3324,10 +3477,12 @@
+             &overlay,
+         );
+         match result {
+-            Ok(()) | Err(PresentError::OutOfDate) => {}
++            Ok(()) => true,
++            Err(PresentError::OutOfDate) => false,
+             Err(error) => {
+                 log::error!("presentation failed: {error}");
+                 event_loop.exit();
++                false
+             }
+         }
+     }
+@@ -3507,3 +3662,273 @@
+         assert!(!should_wait_for_frame(false, false), "a due guest frame does not sleep");
+     }
+ }
++
++
++// MK7 Deck A/B, local numeric measurements only. No raw controller or save data.
++#[derive(Clone, Copy, Default)]
++struct DeckCpu {
++    interpreted: u64,
++    total: u64,
++}
++
++impl DeckCpu {
++    fn read(system: &System) -> Self {
++        let fallback = system.recompiled.as_ref().map_or(0, |code| code.fallbacks());
++        Self {
++            interpreted: system.interpreted_instructions.saturating_add(fallback),
++            total: system.interpreted_instructions.saturating_add(system.recompiled_instructions),
++        }
++    }
++
++    fn percent_since(self, prior: Self) -> f64 {
++        let total = self.total.saturating_sub(prior.total);
++        if total == 0 { return 0.0; }
++        100.0 * self.interpreted.saturating_sub(prior.interpreted) as f64 / total as f64
++    }
++}
++
++#[derive(Default)]
++struct DeckInterval {
++    shown: u32,
++    skipped: u32,
++    failed: u32,
++    guarded: u32,
++    presenting: Duration,
++    max_debt: Duration,
++    max_gap: Duration,
++    long_gaps: u32,
++    swaps: u32,
++    interpreted_pct: f64,
++}
++
++impl DeckInterval {
++    fn gap(&mut self, elapsed: Duration) {
++        self.max_gap = self.max_gap.max(elapsed);
++        self.long_gaps += u32::from(elapsed >= DECK_SHOW_AFTER);
++    }
++
++    fn record(&mut self, skipped: bool, submitted: bool, guarded: bool, elapsed: Duration) {
++        if skipped {
++            self.skipped += 1;
++            return;
++        }
++        self.guarded += u32::from(guarded);
++        self.presenting += elapsed;
++        if submitted {
++            self.shown += 1;
++        } else {
++            self.failed += 1;
++        }
++    }
++}
++
++struct DeckBench {
++    file: Option<std::fs::File>,
++    start: Instant,
++    samples: u32,
++    mode_a: bool,
++    guard_enabled: bool,
++    last_present: Option<Instant>,
++    last_top: u32,
++    phase: Option<bool>, // None = paused, Some(fast_forwarding) = playing.
++    interval: DeckInterval,
++    cpu: DeckCpu,
++}
++impl DeckBench {
++    fn start() -> Option<Self> {
++        if std::env::var("MK7_PROFILE").as_deref()!=Ok("1"){return None;}
++        let path = PathBuf::from(std::env::var_os("MK7_REPORT")?);
++        let guard_enabled = std::env::var("MK7_PACE_GUARD").as_deref() != Ok("0");
++        // Diagnostics must not govern whether the presentation policy runs.
++        let file = Self::report(path, guard_enabled);
++        if file.is_none() { log::warn!("MK7 V4: could not open the performance report"); }
++        let start = Instant::now();
++        Some(Self {
++            file, start, samples: 0, mode_a: false, guard_enabled, last_present: None,
++            last_top: 0, phase: None, interval: DeckInterval::default(), cpu: DeckCpu::default(),
++        })
++    }
++
++    fn report(path: PathBuf, guard_enabled: bool) -> Option<std::fs::File> {
++        use std::io::Write;
++        if path.is_file() {
++            let backup=path.with_file_name("rapport-gpu-precedent.txt");
++            if std::fs::rename(&path,&backup).is_err(){return None;}
++        }
++        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).ok()?;
++        writeln!(file,"MK7 Deck 1.2.3 v4  A=reserved GPU copies + depth scheduling + two-frame tolerance + at most one consecutive skip  B=original copy + original pacing\n# guard_enabled={} threshold_ms={:.3} opt_out=MK7_PACE_GUARD=0. L3/F4 resets the interval. No save data.",
++            guard_enabled, DECK_SHOW_AFTER.as_secs_f64()*1000.0).ok()?;
++        writeln!(file,"# fps=guest, present=successful host submissions/s in same window. top_swaps estimates address changes. copy/sync/present_ms=host ms per guest frame. max_copy_ms=worst per call. guarded=skips prevented. GPU waits, depth tiles and writeback in ms per guest frame overlap. Accelerated includes depth tiles. Counts and bytes per interval. CPU placement shared by A/B. color_gpu excludes depth tiles. large_misses counts refusals >=64 KiB. copy_bytes is current estimated payload. max_gap_ms and long_gaps measure intervals between successful submissions (long >= 1.5 frames). max_debt_ms is peak lateness before presentation. early_batches counts extra submissions, early_busy counts suppressed submissions, early_ms is CPU submission time per frame (included in GPU host time).").ok()?;
++        writeln!(file,"t_s;frame;mode;fps;present;frames;emu_ms;gpu_host_ms;draws;vertices;shading;requests;accelerated;copy_ms;sync_ms;max_copy_ms;rolling_p95;rolling_max;shown;skipped;failed;guarded;present_ms;top_swaps;interpreted_pct;fast;wait_room_ms;wait_done_ms;writebacks;colors;depths;writeback_ms;readback_bytes;surfaces;copy_targets;budget_misses;depth_tiles;depth_tile_ms;color_gpu;large_misses;copy_bytes;max_gap_ms;long_gaps;max_debt_ms;early_batches;early_busy;early_ms").ok()?;
++        Some(file)
++    }
++    fn mark(&mut self,enabled:bool,frame:u64) {
++        use std::io::Write;
++        let Some(file) = &mut self.file else { return };
++        if self.samples < 43200 {
++            let _=writeln!(file,"# switch {:.2} frame={} mode={}",self.start.elapsed().as_secs_f32(),frame,if enabled{"A"}else{"B"});
++        }
++    }
++    fn sample(&mut self,p:menus::Performance,frame:u64,frames:u32,(enabled,n,a,us,sync,worst):(bool,u64,u64,u64,u64,u64),gpu:zakuro_gpu::GpuStats) {
++        use std::io::Write;
++        let iv = std::mem::take(&mut self.interval);
++        if self.samples >= 43200 { return; }
++        self.samples+=1;
++        let div=1000.0*frames.max(1) as f64;
++        let Some(file) = &mut self.file else { return };
++        let _=writeln!(file,"{:.2};{};{};{:.2};{:.2};{};{:.3};{:.3};{:.1};{:.1};{};{};{};{:.4};{:.4};{:.4};{:.2};{:.2};{};{};{};{};{:.4};{};{:.5};{};{:.4};{:.4};{};{};{};{:.4};{};{};{};{};{};{:.4};{};{};{};{:.3};{};{:.3};{};{};{:.4}",
++            self.start.elapsed().as_secs_f64(),frame,if enabled{"A"}else{"B"},p.fps,p.presented_fps,frames,
++            p.emulation_ms,p.gpu_host_ms,p.draws_per_frame,p.vertices_per_frame,
++            match p.gpu_vertex_shaders {Some(true)=>"GPU",Some(false)=>"CPU",None=>"software"},
++            n,a,us as f64/div,sync as f64/div,worst as f64/1000.,p.p95_ms,p.worst_ms,
++            iv.shown,iv.skipped,iv.failed,iv.guarded,iv.presenting.as_secs_f64()*1000.0/frames.max(1) as f64,
++            iv.swaps,iv.interpreted_pct,u8::from(self.phase == Some(true)),
++            gpu.wait_room_us as f64/div,gpu.wait_done_us as f64/div,gpu.writebacks,gpu.color,gpu.depth,
++            gpu.writeback_us as f64/div,gpu.readback_bytes,gpu.surfaces,gpu.copy_targets,gpu.budget_misses,gpu.depth_tiles,gpu.tile_us as f64/div,
++            a.saturating_sub(gpu.depth_tiles),gpu.large_misses,gpu.copy_bytes,
++            iv.max_gap.as_secs_f64()*1000.0,iv.long_gaps,iv.max_debt.as_secs_f64()*1000.0,
++            gpu.early_batches,gpu.early_busy,gpu.early_us as f64/div);
++    }
++}
++
++#[cfg(test)]
++mod deck_tests {
++    use super::*;
++
++    #[test]
++    fn normal_lag_must_reach_the_time_budget_and_already_be_skippable() {
++        let guard = |lag, can_skip| deck_prevent_skip(true, true, true, false, false, false, can_skip, lag, 2 * FRAME_TIME, 0);
++        assert!(!guard(DECK_SHOW_AFTER - Duration::from_nanos(1), true));
++        assert!(guard(DECK_SHOW_AFTER, true));
++        assert!(guard(DECK_SHOW_AFTER * 3, true));
++        assert!(!guard(DECK_SHOW_AFTER, skips_showing(true, false, true, 0)));
++        assert!(!guard(DECK_SHOW_AFTER, skips_showing(true, true, false, 0)));
++        assert!(!guard(DECK_SHOW_AFTER, skips_showing(true, true, true, MAX_SKIPPED)));
++    }
++
++    #[test]
++    fn no_forced_presentation_when_paused_fast_uncapped_interpolating_or_in_control_mode() {
++        let guard = |enabled, playing, emulated, fast, uncapped, interpolating| {
++            deck_prevent_skip(enabled, playing, emulated, fast, uncapped, interpolating, true, Duration::from_secs(1), FRAME_TIME, 1)
++        };
++        assert!(!guard(false, true, true, false, false, false));
++        assert!(!guard(true, false, true, false, false, false));
++        assert!(!guard(true, true, false, false, false, false));
++        assert!(!guard(true, true, true, true, false, false));
++        assert!(!guard(true, true, true, false, true, false));
++        assert!(!guard(true, true, true, false, false, true));
++    }
++
++    #[test]
++    fn sustained_lag_prevents_every_second_skip_without_advancing_guest_frames() {
++        let run = |enabled| {
++            let mut iv = DeckInterval::default();
++            let mut consecutive = 0;
++            let mut gap = Duration::ZERO;
++            for _ in 0..40 {
++                gap += Duration::from_millis(24);
++                let skip = skips_showing(true, true, true, consecutive);
++                let guard = deck_prevent_skip(enabled, true, true, false, false, false, skip, gap, 2 * FRAME_TIME, consecutive);
++                if skip && !guard {
++                    consecutive += 1;
++                    iv.record(true, false, false, Duration::ZERO);
++                } else {
++                    consecutive = 0;
++                    gap = Duration::ZERO;
++                    iv.record(false, true, guard, Duration::from_millis(2));
++                }
++            }
++            iv
++        };
++        let control = run(false);
++        assert_eq!((control.shown, control.skipped, control.guarded), (8, 32, 0));
++        let test = run(true);
++        assert_eq!((test.shown, test.skipped, test.guarded), (20, 20, 20));
++        assert_eq!(test.presenting, Duration::from_millis(40));
++    }
++
++    #[test]
++    fn deck_pacing_does_not_skip_on_marginal_lateness_or_twice_in_a_row() {
++        let veto = |debt, skipped, gap| {
++            deck_prevent_skip(true, true, true, false, false, false, true, gap, debt, skipped)
++        };
++        let short_gap = FRAME_TIME - Duration::from_micros(1);
++        assert!(veto(short_gap, 0, short_gap));
++        assert!(veto(FRAME_TIME, 0, short_gap));
++        assert!(veto(Duration::from_millis(30), 0, short_gap));
++        assert!(veto(2 * FRAME_TIME - Duration::from_nanos(1), 0, short_gap));
++        assert!(!veto(2 * FRAME_TIME, 0, short_gap));
++        assert!(!veto(Duration::from_millis(52), 0, short_gap));
++        assert!(veto(2 * FRAME_TIME, 1, Duration::from_millis(4)));
++        assert!(veto(2 * FRAME_TIME, 0, Duration::MAX));
++        assert!(veto(2 * FRAME_TIME, 0, DECK_SHOW_AFTER));
++        let mut iv = DeckInterval::default();
++        for _ in 0..60 {
++            let guard = veto(Duration::from_micros(500), 0, FRAME_TIME);
++            iv.record(!guard, guard, guard, Duration::from_millis(1));
++        }
++        assert_eq!((iv.shown, iv.skipped, iv.guarded), (60, 0, 60));
++    }
++
++    #[test]
++    fn deck_pacing_recovers_from_one_readback_without_a_burst_of_skips() {
++        let mut debt = Duration::from_millis(31);
++        let mut iv = DeckInterval::default();
++        for _ in 0..30 {
++            let skip = skips_showing(true, !debt.is_zero(), true, 0);
++            let protect = deck_prevent_skip(true, true, true, false, false, false, skip, FRAME_TIME, debt, 0);
++            iv.record(skip && !protect, !skip || protect, protect, Duration::from_millis(1));
++            debt = debt.saturating_sub(Duration::from_millis(2));
++        }
++        assert_eq!((iv.shown, iv.skipped, iv.guarded), (30, 0, 16));
++    }
++
++    #[test]
++    fn deck_gap_counts_are_per_window() {
++        let mut iv = DeckInterval::default();
++        for gap in [FRAME_TIME, DECK_SHOW_AFTER, FRAME_TIME * 3, FRAME_TIME] { iv.gap(gap); }
++        assert_eq!(iv.long_gaps, 2);
++        assert_eq!(iv.max_gap, FRAME_TIME * 3);
++        let _ = std::mem::take(&mut iv);
++        assert_eq!((iv.max_gap, iv.long_gaps), (Duration::ZERO, 0));
++    }
++
++    #[test]
++    fn deck_v4_report_is_consistent() {
++        let dir = std::env::temp_dir().join(format!("mk7-v4-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("rapport-gpu.txt");
++        let file = DeckBench::report(path.clone(), true);
++        assert!(file.is_some());
++        let start = Instant::now();
++        let mut b = DeckBench {
++            file, start, samples: 0, mode_a: true, guard_enabled: true, last_present: None,
++            last_top: 0, phase: None, interval: DeckInterval::default(), cpu: DeckCpu::default(),
++        };
++        b.interval.gap(Duration::from_millis(41));
++        b.interval.max_debt = Duration::from_millis(20);
++        let stats = zakuro_gpu::GpuStats { depth_tiles: 2, copy_bytes: 4096, early_batches: 12, early_busy: 1, early_us: 3000, ..Default::default() };
++        b.sample(menus::Performance::default(), 30, 30, (true,32,32,40,0,9), stats);
++        drop(b);
++        let report = std::fs::read_to_string(&path).unwrap();
++        let lines: Vec<_> = report.lines().collect();
++        assert!(lines[0].contains("v4"));
++        assert_eq!(lines[3].split(';').count(), lines[4].split(';').count());
++        assert!(lines[4].ends_with(";30;0;4096;41.000;1;20.000;12;1;0.1000"));
++        std::fs::remove_file(path).unwrap();
++        std::fs::remove_dir(dir).unwrap();
++    }
++
++    #[test]
++    fn interval_failures_are_distinct_and_counters_reset() {
++        let mut iv = DeckInterval::default();
++        iv.record(false, false, true, Duration::from_millis(1));
++        let old = std::mem::take(&mut iv);
++        assert_eq!((old.failed, old.shown, old.skipped, old.guarded), (1, 0, 0, 1));
++        assert_eq!((iv.failed, iv.shown, iv.guarded, iv.presenting), (0, 0, 0, Duration::ZERO));
++        let start = DeckCpu { interpreted: 100, total: 250 };
++        let end = DeckCpu { interpreted: 101, total: 350 };
++        assert_eq!(end.percent_since(start), 1.0);
++        assert_eq!(start.percent_since(start), 0.0);
++    }
++}
+--- a/crates/zakuro/Cargo.toml
++++ b/crates/zakuro/Cargo.toml
+@@ -31,7 +31,7 @@
+ toml = "1.1.6"
+ rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+ image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+-recomp3ds = { git = "https://github.com/fearkov/3dsrecomp" }
++recomp3ds = { path = "../../../3dsrecomp-730fbac3b104a904d1a3d2faab8b3c903fad7a09" }
+ sha2 = "0.10"
+ gilrs = { version = "0.11.2", features = ["serde-serialize"] }
+ 
+@@ -41,7 +41,7 @@
+ # the computer's camera, for the console's, with the frames turned into
+ # pictures here rather than by its C decoder
+ [target.'cfg(target_os = "linux")'.dependencies]
+-nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l"] }
++nokhwa = { version = "0.10.11", default-features = false, features = [] }
+ 
+ [target.'cfg(windows)'.dependencies]
+ nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -27,7 +27,7 @@
+ thiserror = "2"
+ bitflags = { version = "2", features = ["serde"] }
+ serde = { version = "1", features = ["derive"] }
+-recomp-abi = { git = "https://github.com/fearkov/3dsrecomp" }
++recomp-abi = { path = "../3dsrecomp-730fbac3b104a904d1a3d2faab8b3c903fad7a09/abi" }
+ rayon = "1"
+ memmap2 = "0.9"
+ bytemuck = { version = "1", features = ["derive"] }
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -279,29 +279,6 @@
+ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+ 
+ [[package]]
+-name = "bindgen"
+-version = "0.65.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cfdf7b466f9a4903edc73f95d6d2bcd5baf8ae620638762244d3f60143643cc5"
+-dependencies = [
+- "bitflags 1.3.2",
+- "cexpr",
+- "clang-sys",
+- "lazy_static",
+- "lazycell",
+- "log",
+- "peeking_take_while",
+- "prettyplease",
+- "proc-macro2",
+- "quote",
+- "regex",
+- "rustc-hash 1.1.0",
+- "shlex 1.3.0",
+- "syn 2.0.119",
+- "which",
+-]
+-
+-[[package]]
+ name = "bit-set"
+ version = "0.10.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -474,7 +451,7 @@
+  "find-msvc-tools",
+  "jobserver",
+  "libc",
+- "shlex 2.0.1",
++ "shlex",
+ ]
+ 
+ [[package]]
+@@ -482,15 +459,6 @@
+ version = "1.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
+-
+-[[package]]
+-name = "cexpr"
+-version = "0.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
+-dependencies = [
+- "nom",
+-]
+ 
+ [[package]]
+ name = "cfg-if"
+@@ -546,17 +514,6 @@
+ version = "0.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ceab37c9e94f42414cccae77e930232c517f1bb190947018cffb0ab41fc40992"
+-
+-[[package]]
+-name = "clang-sys"
+-version = "1.9.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
+-dependencies = [
+- "glob",
+- "libc",
+- "libloading",
+-]
+ 
+ [[package]]
+ name = "clipboard-win"
+@@ -1701,12 +1658,6 @@
+ ]
+ 
+ [[package]]
+-name = "glob"
+-version = "0.3.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+-
+-[[package]]
+ name = "glow"
+ version = "0.16.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1858,15 +1809,6 @@
+ ]
+ 
+ [[package]]
+-name = "home"
+-version = "0.5.12"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
+-dependencies = [
+- "windows-sys 0.61.2",
+-]
+-
+-[[package]]
+ name = "http"
+ version = "1.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -2341,12 +2283,6 @@
+ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+ 
+ [[package]]
+-name = "lazycell"
+-version = "1.3.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
+-
+-[[package]]
+ name = "libc"
+ version = "0.2.189"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -2501,12 +2437,6 @@
+  "log",
+  "objc",
+ ]
+-
+-[[package]]
+-name = "minimal-lexical"
+-version = "0.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+ 
+ [[package]]
+ name = "miniz_oxide"
+@@ -2653,23 +2583,11 @@
+ dependencies = [
+  "flume",
+  "image",
+- "nokhwa-bindings-linux",
+  "nokhwa-bindings-macos",
+  "nokhwa-bindings-windows",
+  "nokhwa-core",
+  "paste",
+  "thiserror 2.0.20",
+-]
+-
+-[[package]]
+-name = "nokhwa-bindings-linux"
+-version = "0.1.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bb67e22201a53322291740ca064b20eaaade7222ef0349f312d9b37b004e1984"
+-dependencies = [
+- "libc",
+- "nokhwa-core",
+- "v4l",
+ ]
+ 
+ [[package]]
+@@ -2709,16 +2627,6 @@
+  "bytes",
+  "image",
+  "thiserror 2.0.20",
+-]
+-
+-[[package]]
+-name = "nom"
+-version = "7.1.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+-dependencies = [
+- "memchr",
+- "minimal-lexical",
+ ]
+ 
+ [[package]]
+@@ -3191,12 +3099,6 @@
+ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+ 
+ [[package]]
+-name = "peeking_take_while"
+-version = "0.1.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "19b17cddbe7ec3f8bc800887bab5e717348c95ea2ca0b1bf0837fb964dc67099"
+-
+-[[package]]
+ name = "peniko"
+ version = "0.6.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -3338,16 +3240,6 @@
+ checksum = "bb458bb7f6e250e6eb79d5026badc10a3ebb8f9a15d1fff0f13d17c71f4d6dee"
+ dependencies = [
+  "unicode-xid",
+-]
+-
+-[[package]]
+-name = "prettyplease"
+-version = "0.2.37"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+-dependencies = [
+- "proc-macro2",
+- "syn 2.0.119",
+ ]
+ 
+ [[package]]
+@@ -3551,7 +3443,6 @@
+ [[package]]
+ name = "recomp-abi"
+ version = "0.1.0"
+-source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
+ dependencies = [
+  "libloading",
+ ]
+@@ -3559,7 +3450,6 @@
+ [[package]]
+ name = "recomp3ds"
+ version = "0.1.0"
+-source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
+ dependencies = [
+  "libc",
+  "recomp-abi",
+@@ -4039,12 +3929,6 @@
+ 
+ [[package]]
+ name = "shlex"
+-version = "1.3.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+-
+-[[package]]
+-name = "shlex"
+ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+@@ -4663,26 +4547,6 @@
+ ]
+ 
+ [[package]]
+-name = "v4l"
+-version = "0.14.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d8fbfea44a46799d62c55323f3c55d06df722fbe577851d848d328a1041c3403"
+-dependencies = [
+- "bitflags 1.3.2",
+- "libc",
+- "v4l2-sys-mit",
+-]
+-
+-[[package]]
+-name = "v4l2-sys-mit"
+-version = "0.3.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6779878362b9bacadc7893eac76abe69612e8837ef746573c4a5239daf11990b"
+-dependencies = [
+- "bindgen",
+-]
+-
+-[[package]]
+ name = "vec_map"
+ version = "0.8.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -5000,18 +4864,6 @@
+ version = "0.1.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+-
+-[[package]]
+-name = "which"
+-version = "4.4.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "87ba24419a2078cd2b0f2ede2691b6c66d8e47836da3b6db8265ebad47afbfc7"
+-dependencies = [
+- "either",
+- "home",
+- "once_cell",
+- "rustix 0.38.44",
+-]
+ 
+ [[package]]
+ name = "wide"

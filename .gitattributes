@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.patch -text
+*.md text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.c text eol=lf
+# Keep the exact C source bytes used for the Linux launcher.
+launcher/launch.c -text
